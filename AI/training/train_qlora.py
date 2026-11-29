@@ -333,11 +333,22 @@ def train(config_path, resume=None):
         tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(
-        model_id, quantization_config=bnb, device_map="auto",
+        model_id, quantization_config=bnb,
         torch_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
         attn_implementation=attn_impl,
     )
+    # No device_map="auto". On a single GPU it makes accelerate plan a device
+    # map that does not exist, which reports the impossible "12.24 GiB allocated
+    # on a 6 GiB card" and OOMs models that plainly fit. Load, then move.
+    model = model.to("cuda" if torch.cuda.is_available() else "cpu")
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    # Gradient checkpointing only saves memory with the KV cache disabled.
+    # Left at its default True, transformers warns and keeps every intermediate
+    # anyway, so checkpointing silently does nothing -- and a run that looks
+    # correctly configured OOMs for a reason nothing in the log points at.
+    model.config.use_cache = False
+    if hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
 
     lora = LoraConfig(
         r=int(resolve(cfg, "lora_r", 32)),
