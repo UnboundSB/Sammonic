@@ -27,6 +27,8 @@ def main(argv=None):
                    help="print the per-layer cost table instead of the flow")
     ap.add_argument("--layers", type=int, default=2,
                    help="how many decoder layers to draw in full (0 = none)")
+    ap.add_argument("--connections", action="store_true",
+                   help="list every edge: from module -> to module")
     a = ap.parse_args(argv)
 
     import yaml
@@ -62,6 +64,47 @@ def main(argv=None):
                   f"{attn/1e6:>9.1f} {mlp/1e6:>9.1f} {(attn+mlp)/1e6:>9.1f}")
         print(f"\n  embed_tokens{' / lm_head (tied)' if tied else '':<17}"
               f"{hidden * vocab / 1e6:>9.1f} M   norm {hidden/1e6:.0f}M")
+        return 0
+
+    if a.connections:
+        # Every directed edge in the forward pass, including the two residual
+        # additions that bypass each sublayer. This is the answer to "what is
+        # connected to what"; the flow diagram shows the shape, this shows the
+        # edges, and only this makes the residual paths explicit as data.
+        print()
+        print("CONNECTIONS (from -> to)")
+        print("  token_ids                        -> model.embed_tokens")
+        print("  model.embed_tokens               -> R0  (residual stream)")
+        for i in range(layers):
+            print(f"  --- layer {i} ---")
+            print(f"  R{i} -> model.layers.{i}.input_layernorm")
+            print(f"  model.layers.{i}.input_layernorm  -> self_attn.q_proj")
+            print(f"  model.layers.{i}.input_layernorm  -> self_attn.k_proj")
+            print(f"  model.layers.{i}.input_layernorm  -> self_attn.v_proj")
+            print(f"  self_attn.q_proj                 -> attention (q @ k^T)")
+            print(f"  self_attn.k_proj                 -> attention (q @ k^T) + KV cache")
+            print(f"  self_attn.v_proj                 -> attention (softmax @ v)")
+            print(f"  attention                        -> self_attn.o_proj")
+            print(f"  self_attn.o_proj                 -> ADD R{i}        (residual 1)")
+            print(f"  R{i} -> model.layers.{i}.post_attention_layernorm")
+            print(f"  model.layers.{i}.post_attention_layernorm -> mlp.gate_proj")
+            print(f"  model.layers.{i}.post_attention_layernorm -> mlp.up_proj")
+            print(f"  mlp.gate_proj                    -> SiLU(gate) * up")
+            print(f"  mlp.up_proj                      -> SiLU(gate) * up")
+            print(f"  SiLU(gate) * up                  -> mlp.down_proj")
+            print(f"  mlp.down_proj                    -> ADD R{i}        (residual 2)")
+            if i + 1 < layers:
+                print(f"  R{i} -> model.layers.{i + 1}")
+            else:
+                print(f"  R{i} -> model.norm")
+        print("  --- head ---")
+        print(f"  model.norm                       -> model.lm_head")
+        print(f"  model.lm_head                    -> logits [batch, seq, {vocab:,}]")
+        if tied:
+            print("  model.lm_head                    <- SHARED WEIGHTS with model.embed_tokens")
+        else:
+            print("  model.lm_head                    <- separate weights")
+        print()
         return 0
 
     # ---- the forward pass -------------------------------------------
