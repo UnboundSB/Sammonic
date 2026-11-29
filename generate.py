@@ -56,6 +56,39 @@ def review(chunks_text, script):
 def emit_result(path, secs):
     print("@@RESULT " + json.dumps({"mp3": path, "duration": round(secs, 2)}), flush=True)
 
+
+def atempo_chain(tempo):
+    """Build an ffmpeg atempo chain that slows audio without shifting pitch.
+
+    A single atempo stage is limited to 0.5-100x, so anything slower needs
+    chaining: a 0.42 factor is two stages of 0.6497, whose product is 0.42.
+    Chaining the same value twice is the smallest chain that stays legal.
+    """
+    if tempo <= 0:
+        raise ValueError("tempo must be positive")
+    if tempo >= 0.5:
+        return ["atempo=%s" % _round(tempo)]
+    stages = 2
+    while tempo ** (1.0 / stages) < 0.5:
+        stages += 1
+    value = tempo ** (1.0 / stages)
+    return ["atempo=%s" % _round(value)] * stages
+
+
+def _round(value):
+    text = "%.6f" % value
+    text = text.rstrip("0").rstrip(".")
+    return text if text else "1"
+
+
+def apply_tempo(src, dst, tempo):
+    """Re-time a finished master, pitch preserved, in place at dst."""
+    filters = ",".join(atempo_chain(tempo))
+    log(f"Tempo x{tempo}: ffmpeg {filters}")
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", src, "-af", filters, dst],
+        check=True, capture_output=True)
+
 def trim_silence(wav, sr, top_db=TRIM_TOP_DB):
     """Trim leading/trailing near-silence from a 1-D tensor."""
     if wav.numel() == 0:
@@ -93,7 +126,7 @@ def load_options():
     opts = {
         "script": SCRIPT, "reference": REF_AUDIO,
         "out_wav": OUT_WAV, "out_mp3": OUT_MP3,
-        "preview": False, "quiet": False,
+        "preview": False, "quiet": False, "tempo": 1.0,
     }
     argv = sys.argv[1:]
     i = 0
@@ -108,6 +141,13 @@ def load_options():
             key = flag[2:].replace("-", "_")
             if key in ("script", "reference", "out_wav", "out_mp3"):
                 opts[key] = os.path.abspath(value)
+            elif key == "tempo":
+                try:
+                    opts["tempo"] = float(value)
+                except ValueError:
+                    raise SystemExit("--tempo needs a number, got %r" % value)
+                if opts["tempo"] <= 0:
+                    raise SystemExit("--tempo must be positive")
             i += 1
         i += 1
     return opts
@@ -162,7 +202,22 @@ def main():
     full = torch.cat(pieces)
     full = peak_guard(full)
     ta.save(out_wav, full.unsqueeze(0), sr)
-    log(f"Saved {out_wav} ({full.shape[0] / sr:.1f}s total)")
+    total_s = full.shape[0] / sr
+    log(f"Saved {out_wav} ({total_s:.1f}s total)")
+
+    # ---- Re-time before exporting ----
+    # Chatterbox has no speed control, and its default pace is about 264
+    # words/min: listenable, but far too fast for an induction. atempo slows
+    # the audio without shifting pitch, so the session can be brought into a
+    # hypnotic 90-130 wpm.
+    if opts["tempo"] != 1.0:
+        master = str(out_wav)
+        fresh = str(out_wav) + ".before_tempo.wav"
+        os.replace(master, fresh)
+        apply_tempo(fresh, master, opts["tempo"])
+        os.remove(fresh)
+        total_s /= opts["tempo"]
+        log(f"Re-timed to {total_s:.1f}s ({total_s / 60:.1f} min)")
 
     # ---- Convert to MP3 ----
     log("Converting to MP3...")
@@ -172,7 +227,7 @@ def main():
         out_mp3,
     ], check=True)
     log(f"DONE: {out_mp3}")
-    emit_result(out_mp3, full.shape[0] / sr)
+    emit_result(out_mp3, round(total_s, 2))
 
 if __name__ == "__main__":
     main()
