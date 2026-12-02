@@ -29,6 +29,26 @@ datasets>=3.0
 bitsandbytes>=0.50
 transformers>=5.6
 
+# --- discriminator (AI/discriminator/train.py) ---
+# The discriminator is a ModernBERT sequence classifier, so it needs nothing
+# beyond the training stack above -- transformers already ships
+# ModernBertForSequenceClassification. Listed explicitly because the
+# discriminator's LoRA target module names differ from the generator's and a
+# reader will look here first.
+
+# --- GGUF export (AI/export/) ---
+# Writing GGUF files directly. llama.cpp's own converter is a thin dispatcher
+# now, so we write our own for the two architectures we need.
+gguf>=0.19
+
+# --- LangChain pipeline (AI/chains/) ---
+# G is served by llama-server behind an OpenAI-compatible endpoint, so
+# langchain-openai talks to it with a base_url. langchain-core is the
+# Runnable contract; langchain-text-splitters handles the corpus windowing.
+langchain-core>=0.3
+langchain-openai>=0.2
+langchain-text-splitters>=0.3
+
 # --- notes ---
 # bitsandbytes 0.50 renamed Linear4bit's `double_quant` to
 # `compress_statistics`, and changed the default quant_type from nf4 to fp4.
@@ -38,3 +58,15 @@ transformers>=5.6
 #
 # PEFT warns on transformers < 5.6; the installed 5.2.0 still works, so
 # upgrading transformers is optional but removes the warning.
+#
+# TR trl is NOT installed and is not currently needed: the generator trains
+# with a plain HF Trainer (AI/training/train_qlora.py) and the discriminator
+# is a sequence classifier, which has no use for DPO's machinery. DPO over G
+# using D's scalar reward would need trl -- see AI/MODELS.md stage 3.
+#
+# MODERNBERT-SPECIFIC TRAPS, measured on this machine (see AI/MODELS.md):
+#   - 4-bit quantization does NOT work for ModernBERT with bitsandbytes
+#     0.50.2 + transformers 5.2.0 ("FP4 quantization state not initialized").
+#     The discriminator therefore trains in bf16, not 4-bit.
+#   - fp16 overflows to NaN at long context. Always bf16.
+#   - LoRA targets are ["Wqqv", "Wo", "Wi"], not Qwen's q_proj/gate_proj.

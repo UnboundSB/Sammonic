@@ -28,11 +28,38 @@ def fmt(gb):
     return f"{gb:8.3f} GB"
 
 
-def requirement(model_id, ctx_lengths=(2048, 8192, 32768, 131072)):
+def requirement(model_id, ctx_lengths=(2048, 8192, 32768, 131072), head="both",
+                summary=None):
+    """Compute the requirement for one model.
+
+    `head` selects what sits on top of the backbone:
+      "causal" -- an LM head. Emits vocab x seq logits; this is the cost
+                  that makes a generative discriminator expensive.
+      "value"  -- a scalar scoring head. No LM head, so no vocab logits
+                  tensor at all. This is the shape a reward-model
+                  discriminator wants.
+      "both"   -- print both, because the difference between them is the
+                  whole reason a discriminator can fit on this card.
+
+    Pass a list as `summary` to collect rows for a comparison table.
+    """
     from transformers import AutoConfig
 
     cfg = AutoConfig.from_pretrained(model_id)
-    g = lambda n, d=None: getattr(cfg, n, d)
+
+    # Qwen3.5 and later wrap the text stack in a multimodal container, and
+    # moved rope_theta out of a flat key into a `rope_parameters` dict. Both
+    # changes silently produced None for values this tool needs, so unwrap
+    # and fall back explicitly rather than trusting the flat layout.
+    if hasattr(cfg, "text_config") and cfg.text_config is not None:
+        cfg = cfg.text_config
+    rope = getattr(cfg, "rope_parameters", None) or {}
+
+    def g(n, d=None):
+        v = getattr(cfg, n, None)
+        if v is None and isinstance(rope, dict):
+            v = rope.get(n)
+        return v if v is not None else d
 
     layers = int(g("num_hidden_layers"))
     hidden = int(g("hidden_size"))
@@ -100,12 +127,42 @@ def requirement(model_id, ctx_lengths=(2048, 8192, 32768, 131072)):
         lora += r * (din + dout)
     adapters = lora * 2                 # bf16 A and B matrices
     opt = lora * 6                       # paged AdamW 8-bit: 2 x 8-bit states + fp32 master
+
+    # The vocab logits tensor is the single largest activation cost, and it
+    # only exists if something projects hidden states out to vocab space. A
+    # scalar value head projects hidden -> 1 instead, so it costs ~nothing and
+    # the vocab logits term drops to zero. That is the difference between a
+    # discriminator that fits on a 6 GB card and one that does not.
+    value_logits = lambda seq: hidden * 4 / 1e9   # fp32 hidden -> 1 scalar
+
+    def total_for(seq, kind):
+        lg = logits(seq) if kind == "causal" else value_logits(seq)
+        return q4 + adapters / 1e9 + opt / 1e9 + lg + kv_per_token * seq / 1e9, lg
+
     for seq, label in ((2048, "seq 2048"), (1024, "seq 1024"), (512, "seq 512")):
-        total = q4 + adapters / 1e9 + opt / 1e9 + logits(seq) + kv_per_token * seq / 1e9
-        print(f"    {label}: weights {q4:.2f} + adapters {adapters/1e9:.2f} + "
-              f"optim {opt/1e9:.2f} + logits {logits(seq):.2f} + kv "
-              f"{kv_per_token * seq / 1e9:.2f} = {total:.2f} GB")
+        if head in ("causal", "both"):
+            total, lg = total_for(seq, "causal")
+            print(f"    LM head  {label}: weights {q4:.2f} + adapters "
+                  f"{adapters/1e9:.2f} + optim {opt/1e9:.2f} + logits "
+                  f"{lg:.2f} + kv {kv_per_token * seq / 1e9:.2f} = {total:.2f} GB")
+        if head in ("value", "both"):
+            total, lg = total_for(seq, "value")
+            print(f"    VALUE hd {label}: weights {q4:.2f} + adapters "
+                  f"{adapters/1e9:.2f} + optim {opt/1e9:.2f} + logits "
+                  f"{lg:.2f} + kv {kv_per_token * seq / 1e9:.2f} = {total:.2f} GB")
     print(f"    (activations on top of that, reduced by gradient checkpointing)")
+
+    if summary is not None:
+        t_causal, _ = total_for(2048, "causal")
+        t_value, _ = total_for(2048, "value")
+        summary.append({
+            "model": model_id,
+            "params_b": round(params / 1e9, 2),
+            "q4_weights": round(q4, 3),
+            "train_causal_2048": round(t_causal, 2),
+            "train_value_2048": round(t_value, 2),
+            "infer_4bit_2048": round(q4 + kv_per_token * 2048 / 1e9, 2),
+        })
     return params
 
 
@@ -116,17 +173,71 @@ ABLITERATED = [
     "Goekdeniz-Guelmez/Josiefied-Qwen2.5-7B-Instruct-abliterated-v1",
 ]
 
+# Discriminator candidates. Kept separate from ABLITERATED because the
+# generator and the discriminator are different decisions:
+#
+#   - the generator wants abliteration (refusals block the content)
+#   - the discriminator wants intact judgment AND weights the generator does
+#     not share, or it cannot see the generator's blind spots
+#
+# The 0.5B non-abliterated is here because it is the only candidate that
+# differs from the generator's base in anything other than size.
+DISCRIMINATORS = [
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "Qwen/Qwen2.5-1.5B-Instruct",
+    "Qwen/Qwen2.5-3B-Instruct",
+    "Goekdeniz-Guelmez/Josiefied-Qwen2.5-0.5B-Instruct-abliterated-v1",
+    "Goekdeniz-Guelmez/Josiefied-Qwen2.5-1.5B-Instruct-abliterated-v1",
+    "Goekdeniz-Guelmez/Josiefied-Qwen2.5-3B-Instruct-abliterated-v1",
+]
+
+
+def table(rows):
+    """Compact comparison across candidates."""
+    if not rows:
+        return
+    print(f"\n{'=' * 96}")
+    print("DISCRIMINATOR COMPARISON  (4-bit NF4, r=32 LoRA, seq 2048)")
+    print(f"{'=' * 96}")
+    print(f"{'model':<52} {'params':>7} {'weights':>8} "
+          f"{'train LM':>9} {'train VAL':>10} {'infer':>7}")
+    print("-" * 96)
+    for r in rows:
+        name = r["model"].split("/")[-1]
+        print(f"{name:<52} {r['params_b']:>6.2f}B {r['q4_weights']:>7.2f}G "
+              f"{r['train_causal_2048']:>8.2f}G {r['train_value_2048']:>9.2f}G "
+              f"{r['infer_4bit_2048']:>6.2f}G")
+    print("-" * 96)
+    print("train LM  = LM head, pays vocab logits (seq x vocab x 4 bytes)")
+    print("train VAL = scalar value head, no vocab logits tensor")
+    print("infer     = weights + KV cache at ctx 2048, batch 1")
+    print(f"{'=' * 96}\n")
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("model", nargs="?", default=None)
     ap.add_argument("--all", action="store_true", help="every abliterated candidate")
+    ap.add_argument("--discriminators", action="store_true",
+                    help="every discriminator candidate, plus a comparison table")
+    ap.add_argument("--head", default="both",
+                    choices=("causal", "value", "both"),
+                    help="which head sits on the backbone")
     a = ap.parse_args()
 
-    targets = ABLITERATED if a.all else [a.model or ABLITERATED[0]]
+    rows = []
+    if a.discriminators:
+        targets = DISCRIMINATORS
+    elif a.all:
+        targets = ABLITERATED
+    else:
+        targets = [a.model or ABLITERATED[0]]
     for m in targets:
         try:
-            requirement(m)
+            requirement(m, head=a.head,
+                        summary=rows if a.discriminators else None)
         except Exception as exc:
             print(f"\n{m}\n  ERROR: {str(exc)[:100]}")
+    if a.discriminators:
+        table(rows)
     print()
     sys.exit(0)

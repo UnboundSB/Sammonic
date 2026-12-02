@@ -21,8 +21,10 @@ exactly which part is not, which is the difference between "install Docker" and
 "wait six months for a library".
 """
 
+import os
 import sys
 import traceback
+from pathlib import Path
 
 REQUIRED = ["torch", "transformers", "peft", "accelerate", "datasets", "bitsandbytes"]
 
@@ -107,14 +109,30 @@ def main():
                traceback.format_exc(limit=6).strip())
         return 1
 
-    # ---- realistically: can a 4B model fit at all? ----------------------
-    # 4-bit weights are ~0.5 bytes/param, so a 4B model is roughly:
+    # ---- realistically: can the generator's model fit at all? -----------
+    # 4-bit weights are ~0.5 bytes/param, so a 3B model is roughly:
+    # Probe the model the config actually names, not a hardcoded one. This
+    # used to probe "Qwen/Qwen3-4B-Instruct-2507", which had drifted out of
+    # sync with AI/training/config.yaml -- the check would report the
+    # base model as reachable while training a different model entirely.
     try:
         import transformers
         from transformers import AutoConfig
-        cfg = AutoConfig.from_pretrained("Qwen/Qwen3-4B-Instruct-2507")
-        # The config does not always expose the count; fall back to a sane estimate.
-        print(f"\n      Qwen3-4B-Instruct-2507 config loaded "
+
+        root = os.environ.get("SAMMONIC_ROOT") or str(
+            Path(__file__).resolve().parent.parent)
+        model_id = "huihui-ai/Llama-3.2-3B-Instruct-abliterated"
+        try:
+            import yaml
+            cfg_path = Path(root) / "AI" / "training" / "config.yaml"
+            if cfg_path.exists():
+                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+                model_id = cfg.get("base_model") or model_id
+        except Exception:
+            pass
+
+        cfg = AutoConfig.from_pretrained(model_id)
+        print(f"\n      {model_id} config loaded "
               f"(layers={getattr(cfg, 'num_hidden_layers', '?')}, "
               f"hidden={getattr(cfg, 'hidden_size', '?')})")
         report("base model is reachable", True)

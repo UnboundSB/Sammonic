@@ -312,23 +312,38 @@ dataset/val.jsonl    (10%)
 
 ## 7. Training Design — QLoRA on 6 GB
 
-**Base model:** `Qwen/Qwen3-4B-Instruct-2507` — newer writing quality than the 2.5 generation
-and still small enough for 6 GB QLoRA. `Qwen/Qwen2.5-3B-Instruct` remains the fallback if the
-4B will not fit or its output proves worse on held-out samples. Selection is a single
-`base_model` key in `AI/training/config.yaml`, not a code change.
+> **Model choices live in [`AI/MODELS.md`](AI/MODELS.md).** That file records every
+> candidate that was measured on the target machine, why the winner won, and the
+> traps (fp16 NaN, the 4-bit breakage, the `id2label` export gotcha). This
+> section describes the *mechanism*; `AI/MODELS.md` is authoritative on *which
+> model* and *why*.
+
+**Base model:** `huihui-ai/Llama-3.2-3B-Instruct-abliterated` — 3.21B params, 2.02 GB at
+4-bit, llama.cpp arch `llama`, 131k context. Abliterated because the stock model refuses on
+this corpus; abliterated means no mergekit step and no adapter fighting an inherited
+refusal. Selection is a single `base_model` key in `AI/training/config.yaml`.
+
+**Discriminator:** `answerdotai/ModernBERT-large` — a bidirectional encoder, not a smaller
+generator. D reads (prior paragraph + candidate section) in one forward pass and emits a
+scalar; it never generates, so a causal LM would be strictly more expensive (the vocab
+projection alone OOMs this card — measured) for the same answer. See
+[`AI/discriminator/config.yaml`](AI/discriminator/config.yaml) for the D-side settings.
 
 | Setting | Value | Reason |
 |---|---|---|
-| Quantization | 4-bit NF4, double quant | ~1.8 GB weights |
-| LoRA rank / alpha | r=16, α=32 | capacity vs. VRAM balance |
+| Quantization | 4-bit NF4, double quant | ~2.0 GB weights |
+| LoRA rank / alpha | r=32, α=64 | capacity vs. VRAM balance |
 | LoRA targets | q,k,v,o + gate,up,down | full-attention + MLP adaptation |
 | Optimizer | paged_adamw_8bit | 8-bit states fit the 6 GB budget |
-| Seq length | 2048 | matches section-split samples (~5.5k chars, ~2k tokens) |
+| Seq length | 2048 | matches section-split samples (~5.5k chars, ~1.7k tokens) |
 | Batch / grad accum | 1 × 16 | micro-batch 1, effective 16 |
 | Gradient checkpointing | on | trades compute for activation VRAM |
 | Loss | completion-only (assistant turns) | never train on the instruction |
 
-**Estimated VRAM:** ~4.5–5.5 GB peak — fits with headroom on the RTX 3050 6 GB.
+**Estimated VRAM:** ~3.6 GB peak for G's QLoRA — fits with headroom on the RTX 3050 6 GB.
+D's full fine-tune peaks at 4.04 GB. **The two cannot train at the same time** — train D,
+export it to GGUF, free the VRAM, then train G.
+
 **Dataset gate:** training refuses to start with fewer than 30 accepted scripts (configurable) to avoid memorizing a single session.
 
 ---
@@ -336,14 +351,29 @@ and still small enough for 6 GB QLoRA. `Qwen/Qwen2.5-3B-Instruct` remains the fa
 ## 8. Inference Design
 
 ### 8.1 Script writer (`AI/model/inference.py`)
-- Loads base Qwen2.5-3B-Instruct + LoRA adapter (or merged weights).
+- Loads base `huihui-ai/Llama-3.2-3B-Instruct-abliterated` + LoRA adapter (or merged weights).
 - System prompt = the frozen format contract (same text as the dataset builder's `SYSTEM_PROMPT` — single source of truth).
 - Sampling: temperature 0.8, top-p 0.9, repetition penalty 1.05; stop on closing markers.
 - Output passes the linter before it is shown; violations are flagged inline in the UI, not silently accepted.
+- Served by `llama-server` behind an OpenAI-compatible endpoint, so the LangChain chain talks
+  to it with a `base_url` rather than embedding torch in the pipeline. A GBNF grammar on the
+  request enforces the nine-tag format contract at *decoding* time, so the model cannot emit
+  an illegal tag or an emoji and the fine-tune only has to teach prose and pacing.
 
-### 8.2 Session renderer (`generate.py`)
+### 8.2 Discriminator (`AI/discriminator/`)
+- `answerdotai/ModernBERT-large`, bf16 (fp16 overflows to NaN at long context — measured).
+- Scores (prior paragraph + candidate section) as **one pair in one forward pass**, which is
+  what satisfies the requirement that D account for the paragraph most recently generated
+  before the current one.
+- A score below threshold rejects the section and triggers regeneration (max 3 attempts).
+- Served by a second `llama-server` with `--pooling rank --reranking`, answering `POST /v1/rerank`.
+
+### 8.3 Session renderer (`generate.py`)
 Per-paragraph pipeline: load reference clip → generate → trim silence → LUFS-normalize (−23) → stitch with 0.35 s gaps → peak-guard → WAV → ffmpeg MP3 (24 kHz mono, ~70 kbps).
 **Budget:** ~27 s of audio per 600-char chunk; a 32k-char script ≈ 24 min.
+**Measured rate:** 32,375 chars → 1,417.29 s rendered ⇒ **22.84 chars/sec at tempo 1.0**
+(multiplied by the tempo factor; the default 264 wpm is far too fast for an induction, so
+`generate.py` applies ffmpeg `atempo` after rendering).
 
 ---
 

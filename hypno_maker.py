@@ -22,6 +22,15 @@ OUT_MP3 = os.path.join(APP_DIR, "output.mp3")
 SILENCE_BETWEEN_PARAS = 0.35
 TARGET_LUFS = -23.0
 
+# Measured speech rate for Chatterbox Turbo at tempo 1.0.
+#   script.txt 32,375 chars, 52 paragraphs -> 1,417.29 s rendered (23.62 min)
+#   => 22.84 chars/sec
+# architecture.md:346 says ~27 s per 600-char chunk => 22.2 chars/sec.
+# Two independent sources agree. The old 11.9 constant was 1.92x off.
+# generate.py applies ffmpeg `atempo` after rendering, so the effective rate
+# is CHARS_PER_SEC * tempo.
+CHARS_PER_SEC = 22.84
+
 ALLOWED_TAGS = {"[laugh]", "[chuckle]", "[sigh]", "[gasp]", "[cough]",
                 "[clear throat]", "[sniff]", "[groan]", "[shush]"}
 EMOJI_RE = re.compile(
@@ -76,7 +85,17 @@ def lint_script(text):
     info.append(f"Chunks: {len(paras)} | Total: {len(text)} chars")
     if paras:
         info.append(f"Chunk range: {len(min(paras, key=len))}-{len(max(paras, key=len))} chars")
-    est = len(text) / 11.9  # ~11.9 chars/sec observed for Turbo
+    # MEASURED rate, not estimated. The old constant here was 11.9 chars/sec,
+    # which is 1.92x too slow and predicted 45 min for a script that renders
+    # in 23.6. Ground truth from the actual render:
+    #     script.txt 32,375 chars, 52 paragraphs -> 1,417.29 s  (23.62 min)
+    #     => 22.84 chars/sec at tempo 1.0
+    # architecture.md independently says "~27 s of audio per 600-char chunk"
+    # => 22.2 chars/sec. Two sources agree; 11.9 was the outlier.
+    # generate.py applies ffmpeg `atempo` after rendering, so the effective
+    # rate is 22.84 * tempo. TEMPO is the user's pacing choice.
+    TEMPO = 0.5                       # ~130 wpm, hypnotic
+    est = len(text) / (CHARS_PER_SEC * TEMPO)
     info.append(f"Estimated audio: ~{est/60:.1f} min")
     return errors, warnings, info
 

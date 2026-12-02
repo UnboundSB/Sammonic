@@ -1,0 +1,197 @@
+# Discriminator (D) configuration for the Sammonic script-writer.
+#
+# D is the second model in the pipeline. Its job is narrow:
+#   read (prior paragraph + candidate section) -> emit ONE number
+# The number decides whether the section is kept or regenerated.
+#
+# THE AUTHORITATIVE MODEL DECISIONS LIVE IN AI/MODELS.md. That file records
+# every candidate that was measured on the target machine, why the winner won,
+# and the traps. Read it before changing anything here.
+#
+# Why D is an encoder and not a smaller G:
+#   D never generates. It reads a passage in one bidirectional pass and emits
+#   a scalar. A causal LM used as a discriminator has to run forward over the
+#   whole prefix AND materialize a full-vocabulary logits tensor before
+#   pooling one hidden state -- strictly more work, and more VRAM, for the
+#   same answer. ModernBERT has no vocab projection at all, so its cost is
+#   flat in context length.
+
+# --- model ---------------------------------------------------------------
+# answerdotai/ModernBERT-large
+#   395M params, 1.584 GB on disk, 0.997 GB resident at inference.
+#   8,192-token context. The whole 32,375-char seed script is 7,353 tokens,
+#   so it fits in ONE window -- but D scores per SECTION (~1,272 tokens),
+#   which is what the rejection-sampling loop actually needs.
+#
+# The base checkpoint is a MaskedLM, so the classifier head starts random.
+# That is intentional: D is trained from scratch on our labels, and the
+# base's masked-LM head is discarded. Starting from a random head is honest
+# about the fact that D learns OUR definition of quality, not a generic one.
+#
+# Fallback: rasbt/ai-text-detector-modernbert
+#   Same family, 149M params, 0.31 GB resident, ~2.7x cheaper to train.
+#   Has a real trained HUMAN/AI head, so it is the faster path to a working
+#   binary discriminator -- but 149M is a weaker backbone and its head is
+#   trained for generic AI-text detection, not for prose quality.
+#   Use it when training VRAM is the binding constraint, not as the default.
+base_model: "answerdotai/ModernBERT-large"
+fallback_model: "rasbt/ai-text-detector-modernbert"
+
+# --- architecture --------------------------------------------------------
+# A bidirectional encoder, not a causal LM. See the header note.
+model_type: "modernbert"
+
+# bfloat16, NOT float16. MEASURED: fp16 overflows to NaN at long context:
+#     float16    7355 tok  score=+nan       NaN !!
+#     bfloat16   7355 tok  score=+1.0234     finite
+# This is a silent failure -- you get NaN scores and no error. bfloat16 is
+# also native on RTX 3050, so there is no speed cost.
+dtype: "bfloat16"
+
+# One scalar, not a class vector. The pipeline compares a score against a
+# threshold; a probability distribution would need an extra decision rule.
+num_labels: 1
+
+# 2048. D scores (prior paragraph + candidate section) as one pair, which is
+# ~1,700 tokens for a 5,500-char section. 2048 covers that with headroom.
+#
+# Training memory, MEASURED (bf16, gradient checkpointing on):
+#     mode   seq 1024    seq 2048    seq 4096    seq 8192
+#     full   4.000 GB    4.037 GB    6.268 GB    OOM
+#     lora   2.665 GB    4.575 GB    8.617 GB    OOM
+# Full fine-tune at 2048 is the default: it fits at 4.04 GB, a 395M encoder
+# on a narrow domain converges faster than 7.2M LoRA params, and there is no
+# adapter to merge before GGUF export.
+max_seq_length: 2048
+
+# 4-bit is NOT used. bitsandbytes 0.50.2 + transformers 5.2.0 cannot
+# initialize ModernBERT's fused Wqkv/Wi layers:
+#     "FP4 quantization state not initialized. Please call .cuda() or
+#      .to(device) on the LinearFP4 layer first."
+# Qwen3-0.6B quantizes fine in the same env, so it is model-specific.
+# Unnecessary anyway: bf16 inference is only 0.997 GB.
+load_in_4bit: false
+
+# --- classifier head -----------------------------------------------------
+# llama.cpp's BertModel conversion DROPS the classifier head when id2label is
+# the dummy two-label default:
+#     if len(cls_out_labels) == 2 and cls_out_labels[0] == "LABEL_0":
+#         cls_out_labels = None
+# MEASURED:
+#     id2label={'0':'LABEL_0','1':'LABEL_1'}  -> head exported: False  BAD
+#     id2label={'0':'score'}                  -> head exported: True
+#     id2label={'0':'LABEL_0'}                -> head exported: True
+# The trainer MUST write this into the saved config.json, or the exported
+# GGUF runs but scores nothing.
+id2label:
+  "0": "score"
+
+# Pooling. MEASURED on every ModernBERT candidate checked:
+#     rasbt/ai-text-detector-modernbert      classifier_pooling: mean
+#     answerdotai/ModernBERT-large            classifier_pooling: mean
+#     Alibaba-NLP/gte-reranker-modernbert-base classifier_pooling: mean
+#     tomaarsen/reranker-ModernBERT-large...  classifier_pooling: mean
+# llama.cpp's modernbert defaults to MEAN when the GGUF carries no pooling
+# type, so "mean" agrees on both sides -- no silent score drift at export.
+# The exporter must still write the pooling type explicitly rather than rely
+# on the default, in case that default ever changes.
+classifier_pooling: "mean"
+
+# --- fine-tuning ---------------------------------------------------------
+# Full fine-tune. See the measured table in the header.
+train_mode: "full"
+
+# ModernBERT leaf module names. These are NOT Qwen's names -- using
+# q_proj/gate_proj here raises NoMatchingPeftModuleError. The real modules
+# are attn.Wqkv, attn.Wo, mlp.Wi, mlp.Wo.
+# Only consulted when train_mode is "lora".
+lora_target_modules:
+  - "Wqkv"
+  - "Wo"
+  - "Wi"
+
+# The classifier head is new and must be trained, so it is saved in full
+# rather than adapted. Only consulted when train_mode is "lora".
+modules_to_save:
+  - "classifier"
+
+learning_rate: 1.0e-5          # full fine-tune of a 395M encoder
+lr_scheduler_type: "cosine"
+warmup_ratio: 0.03
+weight_decay: 0.01
+num_train_epochs: 3
+max_grad_norm: 1.0
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16   # effective batch 16
+gradient_checkpointing: true
+
+# --- what D is trained on ------------------------------------------------
+# D's training data comes in three stages, in this order. The stages are
+# listed in AI/discriminator/train.py; the config only records the knobs.
+#
+#   stage 1  rubric distillation. Free labels: run the zero-shot judge
+#            (AI/model/judge.py, rubric in AI/judge_rubric.txt) over the
+#            accepted corpus and reuse its four-axis verdict as D's target.
+#            No human labeling needed.
+#   stage 2  real vs fake. Human scripts = positive, G's own samples =
+#            negative. This is the stage that teaches D what "not
+#            dehumanized" means for THIS corpus.
+#   stage 3  D's scalar becomes the reward for DPO / rejection sampling.
+#
+# The stage-1 teacher is G itself (AI/model/judge.py:base_model_id), not an
+# API model -- the corpus content guarantees API hard refusal.
+training:
+  stage1:
+    source: "rubric_verdicts"
+    rubric: "AI/judge_rubric.txt"
+    teacher: "AI/model/judge.py"
+  stage2:
+    source: "real_vs_fake"
+    positives: "dataset/raw/*.txt"
+    negatives: "dataset/generated/*.txt"
+  stage3:
+    source: "scalar_reward"
+    use: "rejection_sampling"
+
+# --- scoring contract ----------------------------------------------------
+# D's input is the prior paragraph AND the candidate in ONE forward pass.
+# This is what satisfies the requirement that the discriminator account for
+# the paragraph most recently generated before the current one. Measured on
+# the real script:
+#     prior alone          tok=  465  score=-0.1182
+#     prior + section      tok= 1701  score=+0.1553   <- joint scoring works
+#     candidate alone      tok= 1236  score=+0.0728
+#
+# The separator must be a blank line, matching the script's paragraph
+# delimiter, so the pair reads as one continuous passage.
+score_input:
+  separator: "\n\n"
+  include_prior_paragraph: true
+  include_memory_items: true
+
+# Threshold for accept/reject. Calibrated after training, not guessed; this
+# is the starting point for the calibration sweep.
+accept_threshold: 0.5
+max_attempts_per_section: 3
+
+# --- dataset -------------------------------------------------------------
+dataset_dir: "dataset/discriminator"
+train_file: "train.jsonl"
+val_file: "val.jsonl"
+min_samples: 50
+seed: 42
+
+# --- output --------------------------------------------------------------
+output_dir: "AI/discriminator/adapters"
+events_file: "AI/discriminator/events.jsonl"
+
+# GGUF export settings. The exporter must:
+#   1. write id2label = {"0": "score"}  (else the head is dropped)
+#   2. write the pooling type explicitly (else it defaults to mean and
+#      scores differ from the PyTorch model)
+gguf:
+  out_dir: "AI/discriminator/gguf"
+  quantize: ["Q4_K_M", "Q8_0"]
+  serve_flags: ["--pooling", "rank", "--reranking"]
+  endpoint: "/v1/rerank"
