@@ -842,6 +842,33 @@ gguf_export:
   verified_llama: "256/256 tensors byte-identical to llama.cpp"
 
 # =============================================================================
+# WHERE THINGS LIVE ON DISK
+# =============================================================================
+#   D:\sammonic-models\
+#       huihui-ai--Llama-3.2-3B-Instruct-abliterated\   6,888 MB   G
+#       answerdotai--ModernBERT-large\                   1,512 MB   D
+#       rasbt--ai-text-detector-modernbert\                289 MB   D fallback
+#       gguf\
+#           ours_g_q4km.gguf                              2,241 MB   served G
+#           ours_d.gguf                                    287 MB   D, F16
+#           ours_d_q4km.gguf                               101 MB   served D
+#
+#   D:\gguf_test\        scratch. Regenerable; safe to delete.
+#   C:\Users\...\AppData\Local\Temp\opencode\llamacpp\
+#       llama\   llama-server.exe, llama-quantize.exe  (834 MB)
+#       cudart\  the CUDA 12.4 runtime                 (548 MB)
+#       src\     the llama.cpp b12921 source checkout  (195 MB)
+#           -- the authoritative reference for the converter. The
+#              converter's pre-tokenizer probe is checked against it.
+#
+#   Override with SAMMONIC_MODEL_DIR and SAMMONIC_GGUF_WORK.
+disk_layout:
+  model_dir: "D:\\sammonic-models"
+  gguf_work: "D:\\gguf_test"
+  llama_cpp: "%LOCALAPPDATA%\\Temp\\opencode\\llamacpp"
+  cleaner: "AI/export/clean_disk.py (report; --purge to clear)"
+
+# =============================================================================
 # BLOCKERS (as of 2026-12-03, after the chain layer went live)
 # =============================================================================
 # 1. CORPUS. dataset/raw/ holds exactly ONE script (seed_session.txt, 32,375
@@ -888,12 +915,57 @@ gguf_export:
 #    conflict is aider-chat's, not Sammonic's, and is left alone rather
 #    than downgrading the chain stack.
 #
-# 6. DISK. D: has only ~3.7 GB free after the GGUF work (it was 46 GB
-#    before). The models live on D:; the two reference GGUFs plus ours
-#    plus the quantized copies are ~14 GB of that. Set HF_HOME to a D:/E:
-#    path before any further download. The HF cache on C: also still holds
-#    ~9.9 GB of blobs for the 212+ models that were surveyed and can be
-#    purged.
+# 6. DISK. THE POLICY IS NOW WRITTEN DOWN, BECAUSE IT WAS AN EMERGENCY.
+#
+#    MEASURED, 2026-12-03, after the cleanup:
+#        C:  22.8 GB free of 245 GB   (was ~6 GB at the start of the day)
+#        D:  32.2 GB free of 108 GB   (was 3.7 GB -- an emergency)
+#
+#    WHAT WAS DELETED AND WHY IT WAS SAFE:
+#        pip cache (C:)                     6,962 MB  pure cache
+#        llama32_ref.gguf (D:\gguf_test)   6,887 MB  llama.cpp's own
+#                                               conversion of G; the
+#                                               differential verification
+#                                               it was the input to is
+#                                               DONE and recorded above
+#        ours_g.gguf (D:\gguf_test)        7,222 MB  our F16 intermediate;
+#                                               re-creatable in 315 s
+#        answerdotai--ModernBERT-large/onnx 4,475 MB  EIGHT ONNX exports,
+#                                               none of which this
+#                                               pipeline ever opens
+#        pytorch_model.bin (D:)            1,510 MB  byte-identical
+#                                               duplicate of
+#                                               model.safetensors
+#        rasbt_ref.gguf, ours_d.gguf        574 MB  reference / F16
+#                                               intermediates
+#        .cache/huggingface metadata         ~5 MB  download bookkeeping
+#    Total: ~27.6 GB freed on D:, ~7.0 GB on C:.
+#
+#    WHAT WAS KEPT:
+#        the three HF model directories
+#        ours_g_q4km.gguf  2,241 MB   <- the served G
+#        ours_d_q4km.gguf    101 MB   <- the served D
+#        ours_d.gguf         287 MB   <- D's F16 intermediate
+#    The quantized GGUFs were MOVED to D:\sammonic-models\gguf\, out of
+#    the scratch directory, so a future scratch cleanup cannot take the
+#    served models with it.
+#
+#    THE ROOT CAUSE WAS FIXED, NOT JUST THE SYMPTOM.
+#    `AI/export/fetch_models.py` used to snapshot_download the WHOLE
+#    repo. For answerdotai/ModernBERT-large that means eight ONNX
+#    exports (4,474 MB) and a duplicate pytorch_model.bin (1,510 MB) --
+#    6,004 MB for a model that is 1,512 MB of actual weights. IGNORE_
+#    PATTERNS now excludes them, and the discriminator downloads at
+#    1,512 MB instead of 6,004 MB.
+#
+#    REPEATABLE: `python AI/export/clean_disk.py` reports what is
+#    reclaimable; `--purge` clears it. It only deletes things that can
+#    be regenerated, and it never touches the model directories, the
+#    quantized GGUFs, or the dataset.
+#
+#    Set HF_HOME to a D:/E: path before any further download. The HF
+#    cache is a DUPLICATE of the model directory and is the first thing
+#    to purge when disk runs short.
 #
 # 7. D has NO TRAINED CHECKPOINT YET. The chain's D gate is wired and
 #    tested with the fallback architecture, but until D is trained, the

@@ -14,7 +14,37 @@ python AI/export/export_gguf.py export --model D:\sammonic-models\huihui-ai--Lla
 | `llama_to_gguf.py` | G's converter (Llama 3.2 3B) |
 | `modernbert_to_gguf.py` | D's converter (ModernBERT) |
 | `export_gguf.py` | front end: `merge` / `convert` / `quantize` / `export` / `verify` |
+| `check_serving.py` | serves a GGUF and diffs it against the PyTorch model |
 | `fetch_models.py` | downloads G, D and D's fallback to `SAMMONIC_MODEL_DIR` |
+| `clean_disk.py` | reports (and optionally purges) what is reclaimable |
+
+## Disk
+
+`fetch_models.py` used to snapshot-download whole repos. For
+`answerdotai/ModernBERT-large` that means **eight ONNX exports (4,474
+MB)** and a duplicate `pytorch_model.bin` (1,510 MB) — 6,004 MB for a
+model that is 1,512 MB of actual weights, on a drive that had 3.7 GB
+free.
+
+`IGNORE_PATTERNS` now excludes them. The discriminator downloads at
+**1,512 MB instead of 6,004 MB**.
+
+`clean_disk.py` is the repeatable version of the emergency cleanup:
+
+```powershell
+python AI/export/clean_disk.py           # report only
+python AI/export/clean_disk.py --purge   # delete the caches
+```
+
+It only deletes what can be regenerated — the pip cache, the HF
+download cache, the F16 GGUF intermediates, llama.cpp's reference
+conversions, and the dead ONNX / duplicate-weight exports. It never
+touches the model directories, the **quantized** GGUFs (the served
+models), or the dataset.
+
+The quantized GGUFs live in `D:\sammonic-models\gguf\`, not in the
+scratch directory, so clearing the scratch space cannot take the
+served models with it.
 
 ## Why we wrote our own converter
 
@@ -46,6 +76,16 @@ tokenizer.ggml.token_type  : 50368/50368 identical
 tokenizer.ggml.merges      : 50009/50009 identical
 ```
 
+The Llama path was differential-tested the same way on
+`huihui-ai/Llama-3.2-3B-Instruct-abliterated`:
+
+```
+tensor names  : 256/256 identical
+tensor shapes : 256/256 identical
+tensor DATA   : 256/256 byte-identical
+tokenizer.ggml.tokens / token_type / merges : identical
+```
+
 The only metadata differences are the cosmetic `general.name` /
 `general.basename` / `general.size_label` strings, which llama.cpp derives
 from the Hugging Face model card over the network and we derive from the
@@ -57,6 +97,17 @@ To reproduce the comparison:
 python AI/export/gguf_export.py convert --arch modern-bert \
     --model D:\sammonic-models\rasbt--ai-text-detector-modernbert \
     --out D:\gguf_test\ours_d.gguf
+
+python AI/export/gguf_export.py convert --arch llama \
+    --model D:\sammonic-models\huihui-ai--Llama-3.2-3B-Instruct-abliterated \
+    --out D:\gguf_test\ours_g.gguf
+```
+
+And to prove the *served* scores agree with the PyTorch model:
+
+```
+python AI/export/check_serving.py --gguf D:\sammonic-models\gguf\ours_d_q4km.gguf \
+    --model D:\sammonic-models\rasbt--ai-text-detector-modernbert --arch modern-bert
 ```
 
 ## The five traps
