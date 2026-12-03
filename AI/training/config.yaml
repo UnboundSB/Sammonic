@@ -107,9 +107,21 @@ bf16: true
 # the model only learns to write the assistant turn. Training on the
 # instruction as well teaches it to re-emit instructions, which it is never
 # asked to do at inference time.
+#
+# THE MASKING IS TEMPLATE-DRIVEN, NOT MARKER-DRIVEN. This file used to carry
+#     instruction_template: "user"
+#     response_template: "assistant"
+# with the comment "Qwen instruct response markers". Those keys were never
+# read by train_qlora.py -- the trainer renders the conversation with the
+# model's own chat template, tokenizes it once, and masks every token
+# outside the assistant span. The markers were a leftover from the Qwen2.5
+# era, and had they been used they would have been WRONG for Llama 3.2,
+# whose chat template does not emit bare "user"/"assistant" role markers.
+# Keeping dead keys that look load-bearing is how the next person ends up
+# "fixing" the masking. They are gone.
+#
+# Measured on the current dataset (7 section samples):
+#     full sequence : 721..1624 tokens   (max 1624, fits in 2048)
+#     assistant span: 367..1192 tokens
+# so max_seq_length 2048 truncates nothing. MEASURED, not assumed.
 train_on_completions_only: true
-
-# Qwen instruct response markers. Everything before response_marker is
-# masked; these are the delimiters the chat template emits for this family.
-instruction_template: "user"
-response_template: "assistant"

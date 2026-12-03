@@ -15,9 +15,125 @@ produces logits. Built from the config on the meta device, so nothing downloads.
 """
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
+
+
+# ------------------------------------------------------------------ weights
+def _tensor_index(model_path):
+    """Map tensor name -> file, for a local safetensors checkpoint.
+
+    Returns None if the path is not a local checkpoint with safetensors.
+    """
+    p = Path(model_path)
+    if not p.is_dir():
+        return None
+
+    index = p / "model.safetensors.index.json"
+    if index.exists():
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return {name: p / shard for name, shard in data.get("weight_map", {}).items()}
+
+    single = p / "model.safetensors"
+    if single.exists():
+        from safetensors import safe_open
+        with safe_open(str(single), framework="pt") as f:
+            return {name: single for name in f.keys()}
+    return None
+
+
+def inspect_weights(model_id):
+    """Is the LM head REALLY tied to the embedding table?
+
+    `config.json` says `tie_word_embeddings: true`, and for most Llama
+    3 checkpoints that is the whole story: one 128,256 x 3072 table
+    serves both ends, and the model has 3.21B parameters, not 3.6B.
+
+    IT IS NOT THE WHOLE STORY FOR AN ABLITERATED CHECKPOINT.
+    Abliteration works by editing the output projection, so this
+    checkpoint ships a `lm_head.weight` that genuinely DIFFERS from
+    `model.embed_tokens.weight` while the config still claims they are
+    tied. Two consequences, and both of them matter:
+
+      - the parameter count is UNDER-REPORTED by 394M if you trust the
+        config (3.21B vs the real 3.61B), and so is the VRAM cost;
+      - dropping `lm_head` on the way to GGUF UNDOES THE ABLITERATION
+        and gives back a model that refuses.
+
+    So the tie has to be MEASURED, not read off the config. This returns
+    the measurement.
+    """
+    out = {"state": "unknown", "params": None, "rel_fro_err": None,
+           "min_row_cos": None, "rows_differing": None, "detail": ""}
+
+    index = _tensor_index(model_id)
+    if index is None:
+        out["detail"] = "not a local safetensors checkpoint; not measured"
+        return out
+
+    out["params"] = 0
+    # Count each shard ONCE. Iterating the weight_map and summing every
+    # shard's contents counts each tensor as many times as there are
+    # tensors in its shard, which reports 540B for a 3.6B model.
+    seen_shards = set()
+    for shard in index.values():
+        if str(shard) in seen_shards:
+            continue
+        seen_shards.add(str(shard))
+        try:
+            from safetensors import safe_open
+            with safe_open(str(shard), framework="pt") as f:
+                for key in f.keys():
+                    shape = f.get_slice(key).get_shape()
+                    n = 1
+                    for d in shape:
+                        n *= d
+                    out["params"] += n
+        except Exception:
+            pass
+
+    head = "lm_head.weight"
+    emb = "model.embed_tokens.weight"
+    if head not in index or emb not in index:
+        out["state"] = "untied"
+        out["detail"] = f"checkpoint has no {head}; the head is not stored"
+        return out
+
+    try:
+        import torch
+        from safetensors import safe_open
+
+        with safe_open(str(index[head]), framework="pt") as fh:
+            h = fh.get_tensor(head)
+        with safe_open(str(index[emb]), framework="pt") as fe:
+            e = fe.get_tensor(emb)
+
+        hf = h.to(torch.float32)
+        ef = e.to(torch.float32)
+
+        rel = float((hf - ef).norm() / ef.norm())
+
+        cos = torch.nn.functional.cosine_similarity(hf, ef, dim=1)
+        min_cos = float(cos.min())
+        rows_differing = int((cos < 0.9999).sum())
+
+        out["state"] = "tied" if rel < 1e-6 else "untied"
+        out["rel_fro_err"] = rel
+        out["min_row_cos"] = min_cos
+        out["rows_differing"] = rows_differing
+        out["detail"] = (f"rel Frobenius error {rel:.3e}, min per-row cosine "
+                         f"{min_cos:.4f}, {rows_differing:,} rows differ")
+        del hf, ef, h, e
+    except Exception as exc:
+        out["state"] = "unknown"
+        out["detail"] = f"measurement failed: {exc}"
+
+    return out
 
 
 def main(argv=None):
@@ -29,6 +145,9 @@ def main(argv=None):
                    help="how many decoder layers to draw in full (0 = none)")
     ap.add_argument("--connections", action="store_true",
                    help="list every edge: from module -> to module")
+    ap.add_argument("--weights", action="store_true",
+                   help="measure the real weights: is lm_head actually tied "
+                        "to embed_tokens? (loads two tensors)")
     a = ap.parse_args(argv)
 
     import yaml
@@ -49,11 +168,36 @@ def main(argv=None):
     kv_heads = int(g("num_key_value_heads", heads))
     inter = int(g("intermediate_size", 0))
     vocab = int(g("vocab_size"))
-    tied = bool(g("tie_word_embeddings", False))
+    cfg_tied = bool(g("tie_word_embeddings", False))
     head_dim = hidden // heads
 
     print(f"\nmodel: {model_id}")
     print(f"arch : {g('architectures')}   {layers} decoder layers")
+
+    # --- the tie, measured rather than believed ----------------------
+    weights = None
+    if a.weights or Path(str(model_id)).is_dir():
+        weights = inspect_weights(model_id)
+    if weights and weights["state"] != "unknown":
+        tied = weights["state"] == "tied"
+    else:
+        tied = cfg_tied
+    tie_note = ""
+    if weights and weights["state"] == "untied":
+        tie_note = "  (MEASURED: separate weights -- not tied)"
+
+    if weights and weights["params"]:
+        print(f"params: {weights['params']:,} measured from the checkpoint"
+              + (f"   [{weights['params'] / 1e9:.2f}B]" if weights["params"] > 1e9 else ""))
+    if weights and weights["detail"]:
+        print(f"tie   : {weights['detail']}")
+    if cfg_tied and weights and weights["state"] == "untied":
+        print("        ^ config.json says tie_word_embeddings: true. IT IS NOT TIED.")
+        print("          The difference IS the abliteration: dropping lm_head")
+        print("          on the way to GGUF would undo it.")
+
+    if a.weights:
+        return 0
 
     if a.table:
         attn = hidden * (heads + 2 * kv_heads + heads) * head_dim
@@ -64,6 +208,8 @@ def main(argv=None):
                   f"{attn/1e6:>9.1f} {mlp/1e6:>9.1f} {(attn+mlp)/1e6:>9.1f}")
         print(f"\n  embed_tokens{' / lm_head (tied)' if tied else '':<17}"
               f"{hidden * vocab / 1e6:>9.1f} M   norm {hidden/1e6:.0f}M")
+        if not tied:
+            print(f"  lm_head (separate)            {hidden * vocab / 1e6:>9.1f} M")
         return 0
 
     if a.connections:
@@ -71,11 +217,24 @@ def main(argv=None):
         # additions that bypass each sublayer. This is the answer to "what is
         # connected to what"; the flow diagram shows the shape, this shows the
         # edges, and only this makes the residual paths explicit as data.
+        #
+        # `--layers` bounds it. All 28 layers have the IDENTICAL edge set, so
+        # printing all 28 is 28 copies of the same 17 lines and buries the
+        # thing the reader came for. The elision line says exactly what was
+        # skipped, so the output is still complete as a description.
+        show = a.layers if layers > 0 else 0
+        if show > layers:
+            show = layers
+
         print()
         print("CONNECTIONS (from -> to)")
         print("  token_ids                        -> model.embed_tokens")
         print("  model.embed_tokens               -> R0  (residual stream)")
         for i in range(layers):
+            if show and i >= show:
+                print(f"  ... layers {i}..{layers - 1} have the IDENTICAL edge "
+                      f"set (17 edges each, layer {i - 1} shown above) ...")
+                break
             print(f"  --- layer {i} ---")
             print(f"  R{i} -> model.layers.{i}.input_layernorm")
             print(f"  model.layers.{i}.input_layernorm  -> self_attn.q_proj")
@@ -103,7 +262,8 @@ def main(argv=None):
         if tied:
             print("  model.lm_head                    <- SHARED WEIGHTS with model.embed_tokens")
         else:
-            print("  model.lm_head                    <- separate weights")
+            print("  model.lm_head                    <- SEPARATE weights "
+                  "(measured; not tied)")
         print()
         return 0
 
@@ -118,8 +278,11 @@ def main(argv=None):
     print("  token ids  [batch, seq]")
     print("     |")
     print("     v")
-    print(f"  [embed_tokens]   {vocab:,} x {hidden}   "
-          f"<- lookup {'shared with lm_head' if tied else 'separate'}")
+    if tied:
+        print(f"  [embed_tokens]   {vocab:,} x {hidden}   "
+              f"<- lookup, SHARED with lm_head")
+    else:
+        print(f"  [embed_tokens]   {vocab:,} x {hidden}   <- lookup")
     print("     |  hidden states [batch, seq, %d]" % hidden)
     print("     v")
 
@@ -163,7 +326,8 @@ def main(argv=None):
     if tied:
         print(f"  [lm_head]         {vocab:,} x {hidden}   SAME WEIGHTS as embed_tokens")
     else:
-        print(f"  [lm_head]         {vocab:,} x {hidden}   separate weights")
+        print(f"  [lm_head]         {vocab:,} x {hidden}   SEPARATE weights"
+              f"{tie_note}")
     print("     |")
     print("     v")
     print(f"  logits           [batch, seq, {vocab:,}]")
@@ -177,10 +341,18 @@ def main(argv=None):
         print(f"  lm_head <- embed_tokens  TIED: one {vocab:,} x {hidden} table "
               f"serves both ends, so it is counted once")
     else:
-        print(f"  lm_head <- embed_tokens  UNTIED: two tables, both resident")
+        print(f"  lm_head <- embed_tokens  NOT TIED: two {vocab:,} x {hidden} "
+              f"tables, both resident")
+        if weights and weights["rel_fro_err"] is not None:
+            print(f"                         ({weights['detail']})")
+            print("                         The difference is the abliteration.")
+            print("                         Do NOT drop lm_head on export.")
     print(f"  KV cache                {2 * layers * kv_heads * head_dim * 2} bytes/token fp16 "
           f"({2 * layers * kv_heads * head_dim * 2 / 1024:.0f} KB), the per-token "
           f"cost of {heads // kv_heads}:1 grouped-query attention")
+    if weights and weights["params"]:
+        print(f"  real parameter count    {weights['params']:,} measured from the "
+              f"checkpoint")
     print()
     return 0
 

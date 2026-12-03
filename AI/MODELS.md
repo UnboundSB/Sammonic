@@ -71,13 +71,23 @@ generator:
     - "gate_proj"
     - "up_proj"
     - "down_proj"
-  # instruction_template / response_template differ per family; Llama 3.2
-  # emits <|start_header_id|>user<|end_header_id|> ... <|start_header_id|>
-  # assistant<|end_header_id|>. The trainer resolves these from the
-  # tokenizer's chat template rather than hardcoding them -- see
-  # AI/training/train_qlora.py:resolve_chat_markers.
-  instruction_template: "user"
-  response_template: "assistant"
+  # The completion-only mask is TEMPLATE-DRIVEN, not marker-driven. The
+  # trainer renders the conversation with the model's own chat template,
+  # tokenizes it once, and masks every token outside the assistant span.
+  #
+  # There used to be `instruction_template` / `response_template` keys here
+  # ("Qwen instruct response markers") and a reference to a
+  # `resolve_chat_markers` function in train_qlora.py. BOTH were wrong:
+  # the keys were never read by any code, and the function never existed.
+  # Llama 3.2 emits <|start_header_id|>user<|end_header_id|> ...
+  # <|start_header_id|>assistant<|end_header_id|>, so a hardcoded
+  # "user"/"assistant" marker match would have silently failed to mask
+  # anything. They are removed rather than left looking load-bearing.
+  #
+  # MEASURED on the current dataset (7 section samples):
+  #     full sequence  721..1624 tokens  (max 1624 -- fits in 2048)
+  #     assistant span 367..1192 tokens
+  # so max_seq_length 2048 truncates nothing.
 
 # =============================================================================
 # D -- DISCRIMINATOR
@@ -841,6 +851,273 @@ gguf_export:
   verified_modernbert: "138/138 tensors byte-identical to llama.cpp"
   verified_llama: "256/256 tensors byte-identical to llama.cpp"
 
+# =============================================================================
+# HOW TO FINE-TUNE G AND D. THE STRATEGY, SETTLED 2026-12-03.
+# =============================================================================
+#
+# This is the operating plan. Everything else in this file is evidence.
+#
+# THE ONE-LINE VERSION
+# ---------------------
+#   D first (small, 4.0 GB, trains in minutes), export it, free the VRAM,
+#   then G (2.8 GB, trains in hours). Never both at once.
+#
+# ORDER AND WHY
+# -------------
+#   1. corpus bootstrap  ->  2. train D  ->  3. export D  ->  4. free VRAM
+#   ->  5. train G  ->  6. merge + export G
+#
+#   D goes first because D is the cheap experiment that validates the
+#   DATA. If D cannot rank a true continuation above a drifted one on the
+#   corpus, the corpus is the problem, and finding that out costs 20
+#   minutes and 4 GB -- not 8 hours and 3.6B parameters. D's ranking
+#   accuracy is the canary. G's loss curve is not.
+#
+#   They also cannot be co-resident. Measured resident sums:
+#       D (ModernBERT-large, bf16)   0.801 GB inference / 4.037 GB training
+#       G (Llama-3.2-3B, 4-bit NF4)  2.770 GB inference / 2.780 GB training
+#   Co-residency at ctx 8192 (a whole 32k-char script in D's window) is
+#   5.68 GB on a 6 GB card -- OOM risk with zero headroom for activations.
+#   The mitigation is NOT to shrink the models: it is to never put a whole
+#   script in D's context. D scores per SECTION (~1,400 tokens), which is
+#   what the rejection-sampling loop actually needs.
+#
+# ---------------------------------------------------------------- G: the plan
+#
+# METHOD: QLoRA, 4-bit NF4, double-quant, bf16 compute.
+#   Already implemented in AI/training/train_qlora.py. Nothing new needed.
+#
+#   rank 32 / alpha 64 / dropout 0.05
+#   targets: q,k,v,o,gate,up,down (all seven projections)
+#   seq 2048, micro-batch 1, grad-accum 16 (effective batch 16)
+#   lr 1e-4, cosine, warmup 3%, 2-3 epochs, paged_adamw_8bit
+#   loss: completion-only, template-driven masking
+#
+# WHY THIS EXACT CONFIGURATION
+#   r=32 over r=16: the format contract alone is learnable at r=16, but
+#   VOICE is not, and voice is what the corpus actually teaches. r=32 on
+#   all seven projections is 63M trainable params -- 1.7% of the model.
+#   The adapter is ~250 MB, small enough to keep in git.
+#
+#   All seven projections, not just attention: in an instruct model the
+#   MLP carries most of the stylistic signal. Attention-only adapters
+#   learn format; they do not learn prose.
+#
+#   lr 1e-4, not 1e-5: that is a full-fine-tune learning rate. 1e-4 is
+#   the right scale for a LoRA on a 3B model at effective batch 16. 1e-5
+#   under-trains a LoRA by roughly an order of magnitude.
+#
+#   2-3 epochs, and STOP at 2 if the val loss rises. A 3B model on ~30
+#   scripts will happily memorize 3 epochs of 30 scripts and produce a
+#   generator that only works on those 30 themes. The val split is the
+#   only thing standing between a fine-tune and a lookup table.
+#
+# WHAT G IS ACTUALLY BEING TAUGHT
+#   Not the format. The format is enforced by the GBNF grammar at
+#   inference -- a grammar the model cannot argue with. Training on
+#   format is wasted capacity.
+#
+#   G is being taught: VOICE, PACE, and CONTINUITY. The last one is why
+#   the dataset is section-split with the previous section's tail
+#   carried in the prompt (build_dataset.py:carry_context), and why the
+#   chain builds its prompt from the SAME opening_prompt() /
+#   continuation_prompt() functions. Train/serve prompt parity is not
+#   a nicety: it is the difference between a model that continues and a
+#   model that starts over.
+#
+# THE MEMORY LAYER: WHERE IT GOES IN THE FINETUNE
+#   Current design (AI/chains/memory.py): the memory protocol is
+#   ORCHESTRATION. G writes prose; a separate prompt asks G to compress
+#   prose into `[kind] statement` entries under MEMORY_GRAMMAR; a Python
+#   buffer stores, evicts and scores them; the top-k are injected into
+#   the next section's prompt.
+#
+#   That works and it is already live. But it has a weakness worth
+#   naming: the compression is a PROMPT, not a skill. At temperature 0
+#   with a grammar it is reliable; it is still G being asked to do
+#   something it was never trained to do, on a script it was never
+#   trained to compress.
+#
+#   THE BETTER MOVE, and it is the "architectural change to G" done in
+#   the one way that survives GGUF export: bake the memory protocol
+#   INTO THE FINE-TUNE. Train G to emit, at the end of each section:
+#
+#       <section prose>
+#
+#       MEMORY:
+#       [fact] the listener's name is Mara
+#       [image] the lighthouse beam sweeps every six seconds
+#       [directive] never suggest standing up
+#
+#   The chain parses that block out and feeds it to MemoryLayer.write()
+#   instead of making a second LLM call. Everything else -- the buffer,
+#   the eviction, the priority scoring, the top-k read -- stays in Python
+#   where it is inspectable and testable.
+#
+#   WHY THIS IS RIGHT AND NOT OBVIOUS:
+#     - it needs NO new module types, so the GGUF export path is
+#       untouched. It is a text format, not an architecture.
+#     - it halves the per-section generation cost (one call, not two).
+#     - the memory protocol becomes a LEARNED behaviour, so it survives
+#       quantization, so it works at temperature 0 without a prompt that
+#       has to be got right every time.
+#     - GBNF can enforce it. MEMORY_GRAMMAR already exists; the section
+#       grammar needs a MEMORY-block alternative.
+#
+#   WHY IT IS NOT "ADD A MEMORY LAYER TO THE TRANSFORMER":
+#     - bitsandbytes quantizes every nn.Linear. A new Linear comes out
+#       as a frozen random 4-bit layer, so it would need excluding from
+#       quantization AND putting in peft's modules_to_save. A training-
+#       time footgun that only shows up as "the model produces nonsense
+#       after training".
+#     - llama.cpp implements a fixed set of architectures. A novel
+#       module type has no representation in GGUF. The fallback is
+#       transformers + vLLM, which is a different serving story on a
+#       6 GB card.
+#     - Llama 3.2 has 131,072 tokens of context. The whole 32k-char
+#       script is ~7,400 tokens. Nothing does not fit. The real problem
+#       is SELECTION, and selection is a Python problem.
+#
+#   The gold memory blocks for training are cheap to produce: run the
+#   existing compressor over each section of the accepted corpus ONCE,
+#   offline, and store the result as the target. The dataset builder
+#   appends it to the assistant turn; the chain strips it at serving
+#   time. The prompt the compressor uses and the format the model is
+#   trained to emit are the same, so they agree by construction.
+#
+#   NOT `trl`, NOT DPO, NOT a second framework. The plain
+#   transformers.Trainer + peft path is written, dry-run clean, and has
+#   no version risk. DPO would only earn its place in stage 3 of D, and
+#   even there, rejection sampling against D's scalar followed by SFT
+#   needs no new dependency.
+#
+# ---------------------------------------------------------------- D: the plan
+#
+# METHOD: full fine-tune, bf16, pair encoding, one scalar out.
+#   Already implemented in AI/discriminator/train.py. Nothing new needed.
+#
+#   seq 2048, micro-batch 1, grad-accum 16, lr 1e-5, cosine, 3 epochs
+#   num_labels 1, problem_type multi_label_classification
+#   BCEWithLogits against the rubric's SOFT target
+#   encoding: tokenizer(prior, candidate) -- the pair form, verified
+#             token-for-token against llama.cpp's format_prompt_rerank
+#
+# WHY FULL FINE-TUNE AND NOT LoRA
+#   MEASURED (bf16, gradient checkpointing on):
+#       mode   seq 1024    seq 2048    seq 4096    seq 8192
+#       full   4.000 GB    4.037 GB    6.268 GB    OOM
+#       lora   2.665 GB    4.575 GB    8.617 GB    OOM
+#   Full fine-tune at 2048 is 4.04 GB -- it fits, with room to spare on a
+#   6 GB card. And it is the better model: D's task is narrow (one
+#   scalar on a narrow domain) and its classifier head starts RANDOM
+#   (answerdotai/ModernBERT-large is a MaskedLM checkpoint). A 7.2M-param
+#   LoRA on top of a random head is a weaker fit for that than 395M
+#   trainable params. There is also no adapter to merge before export,
+#   which removes a whole class of silent bugs.
+#
+#   LoRA mode is still in the trainer, for the fallback model when VRAM
+#   is the binding constraint (rasbt/ai-text-detector-modernbert is 149M
+#   and trains at 1.59 GB).
+#
+# THE THREE STAGES, IN ORDER
+#   stage 1  rubric distillation. Free labels: run the zero-shot judge
+#            over the accepted corpus, collapse GOOD/FIX/BAD to 1.0/0.5/0.0
+#            with the documented penalties, and train D against the soft
+#            target. Soft targets are why BCEWithLogits is right here.
+#   stage 2  real vs fake vs drift. Positives are real sections; the
+#            DRIFT negatives are the same section paired with a prior
+#            from a DIFFERENT script; the fake negatives are G's own
+#            sections.
+#   stage 3  D's scalar becomes the reward for rejection sampling.
+#
+#   WHY THE DRIFT NEGATIVES ARE THE POINT
+#   Without them D learns "is this human prose?" -- an easier question
+#   than "does this section continue the one before it?". A script can
+#   be flawless human prose that picks up a scene from a different
+#   script entirely, and only the drift negatives say no. The pipeline
+#   asks D exactly that question, so the training data must ask it too.
+#
+# THE METRIC THAT MATTERS IS RANKING, NOT LOSS
+#   Loss is not the question. The pipeline uses D to RANK a candidate
+#   against a drifted alternative, so evaluate_ranking() measures exactly
+#   that on the held-out split: pairwise ranking accuracy (is the true
+#   pair scored above the drifted one?) and AUC.
+#
+#   Interpretation:
+#       AUC >= 0.95  D separates real continuations from drifted ones
+#       AUC >= 0.80  usable, but not sharp -- more data or a bigger head
+#       AUC <  0.80  NOT USABLE AS A GATE YET. Do not wire D into the
+#                    pipeline until this improves.
+#
+#   This is the canary for the corpus. If AUC is low, the fix is more
+#   and better scripts, not more epochs and not a bigger D.
+#
+# ---------------------------------------------------------------- the corpus
+#
+# THE BINDING CONSTRAINT IS NOT VRAM. IT IS CORPUS.
+#
+#   dataset/raw/ has ONE script (seed_session.txt, 32,540 chars).
+#   train_qlora.py refuses below min_scripts 30 / min_samples 50.
+#   The D trainer's stage 1 yields 7 rows, stage 2 yields 7 more.
+#   Everything else is ready; nothing can train until this changes.
+#
+# WHY 30 SCRIPTS AND NOT 5
+#   One script is memorized, not generalized. The seed script alone has
+#   7 sections and a distinct style; a model trained on it will emit
+#   that script's themes regardless of the prompt. The gate is a
+#   quality floor, not a token-count target, and it should stay.
+#
+# WHERE THE 30 COME FROM
+#   Three sources, in decreasing value:
+#     1. HUMAN-WRITTEN scripts in the corpus's own voice. This is the
+#        only source that teaches a voice rather than imitating one.
+#     2. G's own base-model output, kept ONLY when it passes the rubric
+#        judge AND the linter. This is self-distillation: it teaches
+#        format and structure, which is worth something, but it can
+#        only imitate G's own priors. Bootstrapping 30 scripts this way
+#        and training on them makes a better G, but not a better
+#        WRITER -- that requires source 1.
+#     3. G's output as stage-2 NEGATIVES, unfiltered. These are worth
+#        more than filtered ones for D, because D's job is to recognize
+#        the failure mode.
+#
+#   The honest sequencing: use source 3 to get D trained first (it needs
+#   unfiltered negatives, which are free), use source 1 for the corpus
+#   that actually shapes G's voice, and use source 2 to make the
+#   pipeline runnable end to end while the real scripts are written.
+#
+# WHAT "30 SCRIPTS" MEANS IN PRACTICE
+#   30 scripts x 7 sections = 210 section samples. At seq 2048 and
+#   effective batch 16, that is ~13 optimizer steps per epoch. Two
+#   epochs is ~26 steps. That is FEW steps, and it means the LoRA will
+#   be undertrained at 2 epochs -- raise the epoch count to 4-6 for G
+#   specifically, and keep watching the val loss. This is a consequence
+#   of the corpus size, and it is the strongest argument for writing
+#   more scripts rather than more clever training.
+#
+# ---------------------------------------------------------------- the traps
+#
+#   - ModernBERT fp16 -> NaN at long context. Use bf16. Silent failure:
+#     NaN scores, no error.
+#   - ModernBERT 4-bit -> cannot initialize the fused Wqkv/Wi layers in
+#     this env. Use bf16. Model-specific, not a bitsandbytes bug.
+#   - ModernBERT LoRA targets are Wqkv / Wo / Wi, NOT q_proj / gate_proj.
+#   - id2label must be a single key ({"0": "score"}) or llama.cpp drops
+#     the classifier head and the GGUF scores nothing.
+#   - classifier_pooling is "mean" for every ModernBERT candidate; the
+#     exporter must still write it explicitly.
+#   - The abliterated checkpoint's lm_head is NOT tied to embed_tokens
+#     despite config.json saying so. MEASURED: rel Frobenius error
+#     1.798e-02, min per-row cosine 0.9961, 54,466 rows differ. Dropping
+#     lm_head on export UNDOES THE ABLITERATION.
+#   - A GBNF grammar that cannot complete forbids EOS, and generation
+#     runs to max_tokens and gets cut off mid-word. The script grammar's
+#     root is `text (tag text?)*`, which CAN complete. Verified:
+#     finish_reason "stop", server log truncated = 0.
+#   - ChatOpenAI.invoke takes the MESSAGES as the first positional
+#     argument and the options as kwargs. `messages` is not a parameter
+#     of invoke.
+#
 # =============================================================================
 # WHERE THINGS LIVE ON DISK
 # =============================================================================

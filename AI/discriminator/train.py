@@ -725,6 +725,43 @@ def train(args):
          f"id2label={saved['id2label']}, "
          f"classifier_pooling={saved['classifier_pooling']}")
 
+    # --- the metric that actually matters ------------------------------
+    # Loss is not the question. The pipeline uses D to RANK a candidate
+    # against a drifted alternative, so measure that directly, on the
+    # held-out split, with the trained weights.
+    ranking = None
+    if val_rows:
+        note("evaluating ranking on the validation split "
+             "(the metric D is actually used for)")
+        try:
+            ranking = evaluate_ranking(model, tokenizer, val_rows,
+                                       model.device)
+        except Exception as exc:
+            note(f"ranking evaluation failed: {exc}")
+
+    if ranking:
+        acc = ranking.get("ranking_accuracy")
+        auc = ranking.get("auc")
+        note(f"  ranking accuracy : "
+             f"{acc:.4f}" if acc is not None else "  ranking accuracy : n/a")
+        note(f"  AUC              : "
+             f"{auc:.4f}" if auc is not None else "  AUC              : n/a")
+        note(f"  positives/negatives: {ranking.get('positives')}/"
+             f"{ranking.get('negatives')}")
+        if ranking.get("note"):
+            note(f"  note: {ranking['note']}")
+        if auc is not None:
+            if auc >= 0.95:
+                note("  the discriminator separates real continuations from "
+                     "drifted ones")
+            elif auc >= 0.80:
+                note("  usable, but not sharp -- more data or a bigger "
+                     "head would help")
+            else:
+                note("  NOT USABLE AS A GATE YET: D cannot tell a true "
+                     "continuation from a drifted one. Do not wire it into "
+                     "the pipeline until this improves.")
+
     meta = {
         "run_name": run_name,
         "base_model": model_id,
@@ -742,6 +779,7 @@ def train(args):
             "tokenization": "pair: [CLS] prior [SEP] candidate [SEP]",
         },
         "final_loss": result.training_loss,
+        "ranking": ranking,
         "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     (run_dir / "run_meta.json").write_text(
@@ -754,11 +792,113 @@ def train(args):
     emit_result({"adapter": str(run_dir),
                  "final_loss": result.training_loss,
                  "samples": len(train_data),
-                 "base_model": model_id})
+                 "base_model": model_id,
+                 "ranking": ranking})
     note(f"adapter written to {run_dir}")
     note("next: python AI/export/export_gguf.py export --model "
          f"{run_dir}")
     return 0
+
+
+# ------------------------------------------------------- ranking evaluation
+def evaluate_ranking(model, tokenizer, rows, device, batch_size=8,
+                     max_length=2048):
+    """Score the validation rows and measure what D is actually FOR.
+
+    Loss is the wrong metric for a discriminator used as a gate. The
+    pipeline asks D one question: "is this candidate section a plausible
+    continuation of THIS prior paragraph?" A model can have a beautiful
+    loss curve and still be useless at that, if what it learned was "how
+    much does this text look like my corpus" rather than "does this
+    section continue the one before it".
+
+    So the metric that matters is RANKING:
+
+      ranking accuracy  for every candidate section that appears with
+                        both its true prior and a drifted prior, is the
+                        true pair scored HIGHER?
+      AUC               over every positive against every negative.
+
+    A drifted pair is the same section with a prior from a DIFFERENT
+    script. It is the hardest negative there is, and it is the one that
+    tests whether D read the prior at all.
+
+    Returns a dict. Returns None if the rows carry no usable negatives,
+    which is a real possibility when there is only one script and no
+    drift pairs can be built.
+    """
+    import torch
+
+    if not rows:
+        return None
+
+    model.eval()
+
+    scored = []
+    with torch.no_grad():
+        for i in range(0, len(rows), batch_size):
+            chunk = rows[i:i + batch_size]
+            enc = tokenizer([r["text"] for r in chunk],
+                            [r["text_pair"] for r in chunk],
+                            truncation=True, max_length=max_length,
+                            padding=True, return_tensors="pt")
+            enc = {k: v.to(device) for k, v in enc.items()}
+            out = model(**enc)
+            logits = out.logits
+            if logits.dim() > 1:
+                logits = logits[:, 0]
+            for r, lg in zip(chunk, logits.tolist()):
+                scored.append((float(r.get("label", 0.0)), float(lg), r))
+
+    pos = [s for s in scored if s[0] > 0.5]
+    neg = [s for s in scored if s[0] <= 0.5]
+    if not pos or not neg:
+        return {"ranking_accuracy": None, "auc": None,
+                "positives": len(pos), "negatives": len(neg),
+                "note": "no positives or no negatives; ranking is undefined"}
+
+    # --- AUC: P(score(pos) > score(neg)), ties count as half ---------
+    wins = 0.0
+    for _, lp, _ in pos:
+        for _, ln, _ in neg:
+            wins += 1.0 if lp > ln else (0.5 if lp == ln else 0.0)
+    auc = wins / (len(pos) * len(neg))
+
+    # --- pairwise ranking accuracy on the drifted pairs ---------------
+    # Group by the CANDIDATE (the section), because that is what is held
+    # constant between a true pair and a drifted one.
+    by_candidate = {}
+    for label, logit, row in scored:
+        key = row.get("meta", {}).get("cand_key")
+        if key is None:
+            key = hash(row.get("text_pair", ""))
+        by_candidate.setdefault(key, []).append((label, logit, row))
+
+    correct = 0
+    total = 0
+    for _key, group in by_candidate.items():
+        gpos = [g for g in group if g[0] > 0.5]
+        gneg = [g for g in group if g[0] <= 0.5]
+        if not gpos or not gneg:
+            continue
+        for _pl, lp, _pr in gpos:
+            for _nl, ln, _nr in gneg:
+                total += 1
+                if lp > ln:
+                    correct += 1
+                elif lp == ln:
+                    correct += 0.5
+
+    acc = (correct / total) if total else None
+    return {
+        "ranking_accuracy": acc,
+        "auc": auc,
+        "pairs_compared": total,
+        "positives": len(pos),
+        "negatives": len(neg),
+        "mean_positive_logit": sum(p[1] for p in pos) / len(pos),
+        "mean_negative_logit": sum(n[1] for n in neg) / len(neg),
+    }
 
 
 # ---------------------------------------------------------------- dry run
