@@ -95,6 +95,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence
 
+# The bounding rule for the local-continuity tier. It lives in the
+# dataset builder because THAT is where the training prompt is built,
+# and the two MUST agree: the model has to be served the shape it was
+# trained on. See build_dataset.tail_of.
+from AI.datapipeline.build_dataset import CONTEXT_CHARS, tail_of
+
 # Memory item kinds. The kind drives both the compression prompt and the
 # priority defaults below.
 KIND_FACT = "fact"        # a durable fact about the scene or the listener
@@ -117,6 +123,33 @@ DEFAULT_PRIORITY = {
     KIND_FACT: 0.60,
 }
 
+# KINDS THAT ARE PINNED -- never evicted by score.
+#
+# WHY SOME ITEMS ARE PINNED
+# -------------------------
+# The buffer is bounded, so something has to go when it overflows. By
+# default the lowest-scoring item goes, which is the right default for
+# facts: a forgotten detail is recoverable, and a prompt full of trivia
+# is worse than a prompt missing one.
+#
+# But an IMAGE is the script's metaphor. If the lighthouse drops out of
+# the buffer and section 12 describes a forest, the script has silently
+# changed its central image and NOTHING in the system will notice --
+# the linter cannot see it, D scores it as a plausible continuation of
+# its own prior paragraph, and the listener hears two different scenes.
+# That is the single worst continuity failure this pipeline can have,
+# and a bounded buffer with pure score-based eviction makes it likely
+# rather than merely possible.
+#
+# A PROMISE is the same kind of thing: a commitment the script made
+# earlier and has not yet paid off.
+#
+# So images and promises are pinned. They are exempt from eviction, and
+# they are always included in a read. The pin count is itself bounded
+# (max_pinned), because a buffer of nothing but pinned images is a
+# buffer that cannot learn anything new.
+PINNED_KINDS = frozenset({KIND_IMAGE, KIND_PROMISE})
+
 # Words that carry no retrieval signal. Stripped before relevance scoring.
 _STOPWORDS = frozenset("""
 a an the and or but if then than that this these those of in on at to for
@@ -134,6 +167,217 @@ def _keywords(text: str) -> set:
     return {w for w in words if w not in _STOPWORDS and len(w) > 2}
 
 
+# =============================================================================
+# THE REFERENCE MEMORY -- the local-continuity tier
+# =============================================================================
+# THE TWO TIERS, AND WHY THERE ARE TWO
+# ------------------------------------
+#   MemoryLayer      long-range. Compressed facts, score-ranked, top-k.
+#                    "The listener's name is Mara." Survives past the
+#                    point where the raw text has scrolled away.
+#
+#   ReferenceMemory  local. The VERBATIM previous section. "The beam
+#                    sweeps past every six seconds, and you do not
+#                    need to count them." Carries VOICE, not just facts.
+#
+# WHY THE LOCAL TIER HAS TO BE VERBATIM
+# -------------------------------------
+# A compressed fact says WHAT happened. It does not say HOW the script
+# sounds. The next section's continuity with the last one is partly
+# lexical and rhythmic: the sentence length, the register, the
+# recurring phrase. "The listener's name is Mara" tells the model a
+# name, not a voice. The paragraph itself tells it both.
+#
+# The cost is prompt budget and a repetition risk -- a model shown the
+# last paragraph will sometimes echo it. The prompt already handles the
+# repetition risk explicitly ("Continue from exactly there. Do not
+# repeat it, do not restate it"), and D's drift check catches a
+# candidate that merely parrots its prior.
+#
+# WHY IT IS AN OBJECT AND NOT A STRING
+# ------------------------------------
+# Because it has STATE and a LIFECYCLE, and the lifecycle is the whole
+# point:
+#
+#     dump()   the decoder finished a section; that text becomes the
+#              reference for the NEXT one.
+#     clear()  the next generation starts; hand the reference over and
+#              reset the slot, so a stale reference cannot leak forward.
+#
+# Passing a string around (which is what the pipeline used to do) makes
+# those two moments implicit, and they were wrong: the chain passed the
+# ENTIRE previous section while the dataset carried at most
+# CONTEXT_CHARS (700). With the default section_chars of 1800 that is a
+# 2.6x train/serve mismatch, at the highest-attention position in the
+# prompt.
+#
+# WHERE IT SITS
+# -------------
+# AFTER THE ENCODER, in the sense that matters: after the text has been
+# encoded into a prompt, and before the decoder runs. It does NOT sit
+# inside the transformer, between the embedding and the first decoder
+# block, and it could not:
+#
+#   - bitsandbytes quantizes every nn.Linear. A new Linear added to a
+#     4-bit QLoRA model comes out as a FROZEN RANDOM 4-bit layer, so
+#     it would need excluding from quantization AND putting in peft's
+#     modules_to_save. A training-time footgun that only shows up as
+#     "the model produces nonsense after training".
+#   - llama.cpp implements a fixed set of architectures. A novel module
+#     type has no representation in GGUF. The fallback is transformers
+#     + vLLM, which is a different serving story on a 6 GB card.
+#   - Llama 3.2 has 131,072 tokens of context. The whole 32k-char
+#     script is ~7,400 tokens. Nothing does not fit. The real problem
+#     is SELECTION, and selection is a Python problem.
+#
+# What sits inside the transformer is the residual stream, and the
+# reference memory's job is to decide what goes INTO that stream's
+# prompt. Same job, one layer earlier, and it survives quantization.
+
+@dataclass
+class ReferenceItem:
+    """One dumped section, as the reference memory sees it."""
+
+    text: str                  # the bounded tail, as it goes in the prompt
+    last_paragraph: str = ""   # the final paragraph, verbatim
+    section_index: int = -1
+    chars: int = 0
+    dumped_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict:
+        return {
+            "section_index": self.section_index,
+            "chars": self.chars,
+            "last_paragraph_chars": len(self.last_paragraph),
+            "dumped_at": self.dumped_at,
+        }
+
+
+class ReferenceMemory:
+    """The local-continuity tier: the verbatim previous section.
+
+    dump() -> clear() -> dump() -> clear() ...
+
+    ONE SLOT, ONE SHOT. The reference belongs to the section that comes
+    immediately after the one that produced it. It is not a store and
+    not a history; it is a hand-off.
+    """
+
+    def __init__(self, max_chars: int = CONTEXT_CHARS):
+        # The bound is CONTEXT_CHARS, not a new number, because this is
+        # the same quantity the dataset builder uses. If they ever
+        # diverge, the model is served a shape it was not trained on.
+        self.max_chars = int(max_chars)
+        self._item: Optional[ReferenceItem] = None
+        # The last paragraph survives the hand-off. It is D's continuity
+        # anchor and D scores every ATTEMPT of the section, so it has to
+        # stay available for the whole section -- not just until the
+        # prompt was built.
+        self._last_paragraph = ""
+        self._dumps = 0
+        self._clears = 0
+
+    # ------------------------------------------------------------- dump
+    def dump(self, text: str, section_index: Optional[int] = None) -> ReferenceItem:
+        """Store the decoder's latest output as the reference.
+
+        `text` is the RAW section, as the decoder produced it. The
+        bounding is applied here, by the shared rule, so the reference
+        that reaches the prompt is exactly the shape the training
+        samples used.
+
+        A new dump REPLACES the old one. That is what makes the
+        revision loop correct: when a section is rejected and
+        regenerated, the reference is re-dumped with the text that
+        actually went into the script, not the text that was thrown
+        away.
+        """
+        text = (text or "").strip()
+        paras = [p.strip() for p in text.split("\n\n") if p.strip()]
+
+        item = ReferenceItem(
+            text=tail_of(text, self.max_chars),
+            last_paragraph=paras[-1] if paras else "",
+            section_index=int(section_index) if section_index is not None else -1,
+            chars=len(text),
+        )
+        self._item = item
+        self._last_paragraph = item.last_paragraph
+        self._dumps += 1
+        return item
+
+    # ----------------------------------------------------------- clear
+    def clear(self) -> str:
+        """Hand the reference over to the prompt builder, and reset.
+
+        This is the "the next sequence starts" operation. It RETURNS
+        the reference text and empties the slot, so a reference cannot
+        be injected twice, and a stale one cannot leak into a later
+        section if the dump step was skipped.
+
+        It is called ONCE PER SECTION, before the attempt loop -- not
+        once per attempt. A revision re-sends the same prompt with the
+        complaint appended, so it needs the same reference; if clear()
+        were called per attempt the second attempt would generate with
+        no continuity at all.
+
+        The LAST PARAGRAPH is NOT cleared. It is D's continuity anchor,
+        and D scores every attempt of the section, so it has to outlive
+        the hand-off. It is replaced at the next dump().
+        """
+        self._clears += 1
+        item = self._item
+        self._item = None
+        return item.text if item else ""
+
+    def peek(self) -> str:
+        """Read the reference WITHOUT consuming it."""
+        return self._item.text if self._item else ""
+
+    @property
+    def last_paragraph(self) -> str:
+        """The final paragraph of the dumped section.
+
+        This is D's continuity anchor -- "the paragraph most recently
+        generated before the current one" -- and it is kept separately
+        from the bounded tail because the tail can be empty while the
+        last paragraph is not.
+        """
+        return self._last_paragraph
+
+    def clear_all(self) -> None:
+        """Forget everything. Used at the start of a run."""
+        self._item = None
+        self._last_paragraph = ""
+
+    # -------------------------------------------------------- reporting
+    def snapshot(self) -> Dict:
+        """A JSON-able view, for logs and debugging.
+
+        The reference memory is inspectable for the same reason the
+        memory layer is: when a script breaks continuity, the first
+        question is "what was the model actually shown", and this
+        answers it.
+        """
+        item = self._item
+        return {
+            "max_chars": self.max_chars,
+            "dumps": self._dumps,
+            "clears": self._clears,
+            "armed": item is not None,
+            "item": item.to_dict() if item else None,
+        }
+
+    def __repr__(self) -> str:
+        state = "armed" if self._item else "empty"
+        return (f"ReferenceMemory({state}, "
+                f"{self._dumps} dumps, {self._clears} clears, "
+                f"max_chars={self.max_chars})")
+
+
+# =============================================================================
+# THE MEMORY LAYER -- the long-range tier
+# =============================================================================
 @dataclass
 class MemoryItem:
     """One durable thing the script has established.
@@ -152,10 +396,14 @@ class MemoryItem:
     # keeps being relevant survives eviction.
     last_used: float = field(default_factory=time.time)
     uses: int = 0
+    # Exempt from score-based eviction. See PINNED_KINDS.
+    pinned: bool = False
 
     def __post_init__(self):
         if self.priority is None:
             self.priority = DEFAULT_PRIORITY.get(self.kind, 0.5)
+        if self.kind in PINNED_KINDS:
+            self.pinned = True
         self._kw = _keywords(self.body)
 
     @property
@@ -176,6 +424,7 @@ class MemoryItem:
             "section_index": self.section_index,
             "created_at": self.created_at,
             "uses": self.uses,
+            "pinned": self.pinned,
         }
 
 
@@ -215,20 +464,26 @@ class MemoryLayer:
     """
 
     def __init__(self, capacity: int = 12, max_chars: int = 2400,
-                 recency_half_life: float = 900.0):
+                 recency_half_life: float = 900.0,
+                 max_pinned: int = 4):
         self.capacity = int(capacity)
         self.max_chars = int(max_chars)
         # Seconds after which the recency signal halves. Long enough that
         # the opening of a script is not immediately stale, short enough
         # that a genuinely finished thread can age out.
         self.recency_half_life = float(recency_half_life)
+        # How many pinned items may exist at once. The pin has to be
+        # bounded too: a buffer of nothing but pinned images cannot
+        # learn anything new.
+        self.max_pinned = int(max_pinned)
         self._items: List[MemoryItem] = []
         self._section_index = -1
 
     # ------------------------------------------------------------- write
     def write(self, body: str, kind: str = KIND_FACT,
               priority: Optional[float] = None,
-              section_index: Optional[int] = None) -> MemoryItem:
+              section_index: Optional[int] = None,
+              pinned: Optional[bool] = None) -> MemoryItem:
         """Store one compressed statement.
 
         `body` should be a short, self-contained sentence. The layer does
@@ -236,6 +491,9 @@ class MemoryLayer:
         refuse empty statements, because an empty memory item is worse
         than no memory item: it consumes a slot and teaches the reader
         that memory can be empty.
+
+        `pinned` overrides the kind-based default (see PINNED_KINDS).
+        Pass False to deliberately let an image age out.
         """
         body = (body or "").strip()
         if not body:
@@ -251,6 +509,8 @@ class MemoryLayer:
 
         item = MemoryItem(body=body, kind=kind, priority=priority,
                           section_index=int(section_index))
+        if pinned is not None:
+            item.pinned = bool(pinned)
         self._items.append(item)
         self._section_index = max(self._section_index, int(section_index))
         self._evict()
@@ -260,7 +520,7 @@ class MemoryLayer:
         """Store several statements at once.
 
         `entries` is an iterable of either a string or a dict with
-        `body` / `kind` / `priority` keys.
+        `body` / `kind` / `priority` / `pinned` keys.
         """
         written = []
         for entry in entries:
@@ -271,6 +531,7 @@ class MemoryLayer:
                     entry.get("body", ""),
                     kind=entry.get("kind", KIND_FACT),
                     priority=entry.get("priority"),
+                    pinned=entry.get("pinned"),
                     section_index=section_index))
             else:
                 raise ValueError(
@@ -285,19 +546,57 @@ class MemoryLayer:
         Eviction order is by `effective_priority`, with the oldest item
         breaking ties. Items that have been read back are protected by
         their `uses` counter.
+
+        PINNED ITEMS ARE NEVER EVICTED BY SCORE. The metaphor must not
+        age out because a handful of facts scored higher -- see
+        PINNED_KINDS for why that failure is the worst one this
+        pipeline can have. The pin count is bounded separately: when
+        too many items are pinned, the OLDEST pinned one goes, because
+        a script's current metaphor supersedes the one it had before.
         """
         while len(self._items) > self.capacity:
-            self._items.remove(self._eviction_candidate())
+            victim = self._eviction_candidate()
+            if victim is None:
+                break
+            self._items.remove(victim)
+
         while self.total_chars > self.max_chars and self._items:
-            # Never evict the only item: a memory layer that empties itself
-            # is worse than one that is slightly over budget.
+            # Never evict the only item: a memory layer that empties
+            # itself is worse than one that is slightly over budget.
             if len(self._items) == 1:
                 break
-            self._items.remove(self._eviction_candidate())
+            victim = self._eviction_candidate()
+            if victim is None:
+                break
+            self._items.remove(victim)
 
-    def _eviction_candidate(self) -> MemoryItem:
-        return min(self._items,
-                   key=lambda it: (it.effective_priority, it.created_at))
+        # Bound the pin count. Oldest pinned goes first: a script's
+        # current metaphor supersedes the one it started with.
+        while self.pinned_count > self.max_pinned:
+            pinned = [it for it in self._items if it.pinned]
+            if not pinned:
+                break
+            oldest = min(pinned, key=lambda it: it.created_at)
+            self._items.remove(oldest)
+
+    @property
+    def pinned_count(self) -> int:
+        return sum(1 for it in self._items if it.pinned)
+
+    def _eviction_candidate(self) -> Optional[MemoryItem]:
+        """The item to drop next, or None if nothing may be dropped.
+
+        Pinned items are skipped. If EVERY item is pinned, the oldest
+        pinned one is returned -- there is no other way to make room,
+        and refusing to evict would silently break the character bound.
+        """
+        unpinned = [it for it in self._items if not it.pinned]
+        if unpinned:
+            return min(unpinned,
+                       key=lambda it: (it.effective_priority, it.created_at))
+        if self._items:
+            return min(self._items, key=lambda it: it.created_at)
+        return None
 
     @property
     def total_chars(self) -> int:
@@ -352,6 +651,14 @@ class MemoryLayer:
         for this section -- the thing the section has to be consistent
         with. `kinds` optionally restricts the selection (e.g. only images,
         when the section is supposed to develop a metaphor).
+
+        PINNED ITEMS ARE ALWAYS INCLUDED, before the scored ones, and
+        they do not consume the top_k budget against the scored
+        candidates -- they consume it against the total, because a pin
+        that is not read is not a pin. If there are more pinned items
+        than top_k, the highest-priority pinned ones win.
+
+        The scored items then fill whatever room is left.
         """
         if top_k <= 0:
             return ReadResult(items=[], query_keywords=set())
@@ -364,11 +671,19 @@ class MemoryLayer:
         if not pool:
             return ReadResult(items=[], query_keywords=query_keywords)
 
-        scored = [(self.score(it, query_keywords, now), it) for it in pool]
+        pinned = sorted([it for it in pool if it.pinned],
+                        key=lambda it: (-it.effective_priority, it.created_at))
+        rest = [it for it in pool if not it.pinned]
+
+        scored = [(self.score(it, query_keywords, now), it) for it in rest]
         scored.sort(key=lambda pair: (-pair[0], pair[1].created_at))
 
-        chosen = [it for _s, it in scored[:top_k]]
-        dropped = [it for _s, it in scored[top_k:]]
+        chosen = list(pinned[:top_k])
+        dropped = pinned[top_k:]
+        room = top_k - len(chosen)
+        if room > 0:
+            chosen += [it for _s, it in scored[:room]]
+            dropped += [it for _s, it in scored[room:]]
 
         for it in chosen:
             it.uses += 1
@@ -390,12 +705,15 @@ class MemoryLayer:
             "max_chars": self.max_chars,
             "total_chars": self.total_chars,
             "section_index": self._section_index,
+            "pinned_count": self.pinned_count,
+            "max_pinned": self.max_pinned,
             "items": [it.to_dict() for it in self._items],
         }
 
     def __repr__(self) -> str:
         return (f"MemoryLayer({len(self._items)}/{self.capacity} items, "
                 f"{self.total_chars}/{self.max_chars} chars, "
+                f"{self.pinned_count} pinned, "
                 f"section={self._section_index})")
 
 

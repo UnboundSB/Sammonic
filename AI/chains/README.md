@@ -4,11 +4,120 @@ G writes, D judges, the memory layer remembers.
 
 ```
 AI/chains/
-    memory.py         G's memory layer: write -> buffer -> read
+    memory.py         G's memory: the reference tier and the facts tier
     generator.py      G, over llama-server's OpenAI-compatible chat endpoint
     discriminator.py  D, over llama-server's /v1/rerank endpoint
     pipeline.py       the loop: memory read -> generate -> lint -> score -> revise
 ```
+
+## The two memory tiers
+
+G has **two** memories, and they do different jobs. Confusing them is
+the most common way to get continuity wrong.
+
+| | tier | holds | lifetime | carries |
+|---|---|---|---|---|
+| `ReferenceMemory` | **local** | the VERBATIM previous section | one section (dump → clear) | voice, rhythm, local continuity |
+| `MemoryLayer` | **long-range** | compressed `[kind] statement` facts | bounded buffer, evicted by score | facts, metaphors, promises |
+
+A compressed fact says **what** happened. It does not say **how the
+script sounds**. "The listener's name is Mara" tells the model a name,
+not a voice — the sentence length, the register, the recurring phrase.
+The paragraph itself carries both, so the local tier is verbatim.
+
+The long-range tier exists because the raw text has to scroll away
+eventually. A 30-minute script is ~20,000 tokens of prose; the prompt
+cannot hold all of it and still be useful.
+
+### The reference memory's lifecycle
+
+```
+   section N is generated
+        |
+        v
+   reference.dump(section_N_text)      <- the decoder's output becomes the reference
+        |
+   section N+1 starts
+        |
+        v
+   reference.clear()  -> the bounded tail, into the prompt
+        |
+   section N+1 is generated ...
+```
+
+`dump()` takes the decoder's **raw output** and bounds it. `clear()`
+hands it over and empties the slot, so a reference cannot be injected
+twice and a stale one cannot leak forward.
+
+**`clear()` is called once per SECTION, not once per attempt.** A
+revision is the same generation with a complaint appended, so it must
+see the same context the first attempt saw. If `clear()` were called
+per attempt, the revision would generate with no continuity at all.
+
+The **last paragraph** survives the hand-off. It is D's continuity
+anchor, and D scores every attempt of the section, so it has to
+outlive the prompt.
+
+### The bound is the DATASET's bound
+
+`ReferenceMemory` bounds the reference with `build_dataset.tail_of()`,
+which is the *same function* the dataset builder uses to build the
+training prompt. Both use `CONTEXT_CHARS` (700).
+
+This is not tidiness. The chain used to pass the **entire** previous
+section while the dataset carried at most 700 characters. With the
+default `section_chars` of 1800, that is a **2.6× train/serve
+mismatch** — at the highest-attention position in the prompt, which is
+where a mismatch costs the most. The model was trained to continue from
+a 700-character tail and was served an 1800-character one.
+
+`selftest_chains.py` asserts the parity directly: the reference the
+chain serves is *exactly* what the dataset trains on.
+
+### Pinned memory items
+
+The facts buffer is bounded, so something has to go when it overflows.
+By default the lowest-scoring item goes, which is right for facts: a
+forgotten detail is recoverable.
+
+But an **image** is the script's metaphor. If the lighthouse drops out
+of the buffer and section 12 describes a forest, the script has
+silently changed its central image — and **nothing in the system will
+notice**. The linter cannot see it. D scores it as a plausible
+continuation of its own prior paragraph. The listener hears two
+different scenes.
+
+So `image` and `promise` items are **pinned**: exempt from score-based
+eviction, and always included in a read. The pin count is bounded too
+(`max_pinned`, default 4) — a buffer of nothing but pinned images
+cannot learn anything new — and when the cap is hit, the *oldest*
+pinned item goes, because a script's current metaphor supersedes the
+one it started with.
+
+### Where the memory sits
+
+**After the encoder, before the decoder** — in the sense that the
+reference memory decides what goes *into* the prompt, after the text
+has been encoded and before the decoder runs.
+
+It does **not** sit inside the transformer, between the embedding and
+the first decoder block, and it could not:
+
+- bitsandbytes quantizes every `nn.Linear`. A new Linear added to a
+  4-bit QLoRA model comes out as a **frozen random 4-bit layer**, so it
+  would need excluding from quantization *and* putting in peft's
+  `modules_to_save` — a footgun that only shows up as "the model
+  produces nonsense after training".
+- llama.cpp implements a **fixed set of architectures**. A novel module
+  type has no representation in GGUF. The fallback is transformers +
+  vLLM, which is a different serving story on a 6 GB card.
+- Llama 3.2 has **131,072 tokens of context**. The whole 32k-char
+  script is ~7,400 tokens. Nothing does not fit. The real problem is
+  **selection**, and selection is a Python problem.
+
+What lives inside the transformer is the residual stream. The
+reference memory's job is to decide what goes into that stream's
+prompt — same job, one layer earlier, and it survives quantization.
 
 ## The two servers
 
@@ -67,20 +176,54 @@ surface, so the pipeline does not care which it has.
 
 ## The loop, per section
 
-1. **MEMORY READ** — pull the durable facts this section must respect.
-   Ranked by priority + relevance + recency.
-2. **GENERATE** — ask G for one section, under a running character
+1. **REFERENCE CLEAR** — hand the previous section's bounded tail to
+   the prompt. Once per section, before the attempt loop.
+2. **MEMORY READ** — pull the durable facts this section must respect.
+   Ranked by priority + relevance + recency, with pinned items always
+   included.
+3. **GENERATE** — ask G for one section, under a running character
    budget.
-3. **LINT** — deterministic format check: the nine cue tags, the
+4. **LINT** — deterministic format check: the nine cue tags, the
    paragraph rules, no emoji, no stage directions.
-4. **SCORE** — ask D to judge (prior paragraph + candidate) as ONE pair.
+5. **SCORE** — ask D to judge (prior paragraph + candidate) as ONE pair.
    One number.
-5. **REVISE** — if the lint failed or the score was too low, send the
-   offending text back with the specific complaint and try again.
-6. **MEMORY WRITE** — compress the accepted section into a few durable
-   statements and put them in the buffer.
+6. **REVISE** — if the lint failed or the score was too low, send the
+   offending text back with the specific complaint and try again. The
+   same reference is reused.
+7. **REFERENCE DUMP + MEMORY WRITE** — the accepted text becomes the
+   next section's reference, and is compressed into durable facts.
 
 ## The things that are easy to get wrong
+
+### The generator and the pipeline must share ONE memory layer
+
+`GeneratorChain` creates a `MemoryLayer` in its constructor. The
+pipeline creates one too. **They were two different objects**: the
+generator read from its own (always empty) layer and the pipeline wrote
+to its own.
+
+The symptom was the worst kind — nothing looked wrong. The buffer
+filled up, the snapshot listed the facts, every item had `uses: 0`
+because nothing was ever read, and the model generated as if it had no
+memory at all.
+
+`ScriptPipeline.__init__` now wires them together
+(`self.generator.memory = self.memory`), so **every** construction path
+is correct, including a caller that assembles the generator and the
+pipeline separately. `selftest_chains.py` asserts the identity, and the
+live run asserts that items have `uses > 0`.
+
+### A section may legitimately end with a cue tag
+
+The script grammar's root is `text (tag text?)*` — the trailing `text?`
+is optional, so the section may end with a tag (`"... [laugh]"`), and
+the model naturally does. That is a deliberate sound, **not** a
+truncation.
+
+The sentence-boundary check strips trailing allowed tags before
+looking at the last character, so it still catches a mid-word cut
+without firing on a cue. A mid-word cut is what a token limit or a
+broken stop condition looks like, and it is audible in the TTS output.
 
 ### The format contract is a grammar, not a hope
 
@@ -189,10 +332,15 @@ python AI/chains/selftest_chains.py --live --minutes 4
 ```
 
 The offline checks cover the duration arithmetic, the memory layer's
-write/buffer/read behaviour, the memory parser, both grammars, and the
-dataset↔chain prompt contract. The live run adds: a real script comes
-out with no illegal tag, a clean sentence-boundary ending, a filled
-and bounded memory buffer, and a budget that was respected.
+write/buffer/read behaviour, the memory parser, both grammars, the
+dataset↔chain prompt contract, the **pipeline↔generator memory
+wiring**, the reference memory's dump/clear lifecycle, and the pinned
+items. **84 offline checks, under a second.**
+
+The live run adds: a real script comes out with no illegal tag, a clean
+sentence-boundary ending, a filled and bounded memory buffer that was
+actually *read*, one dump and one clear per section, and a budget that
+was respected. **101 checks total.**
 
 To check the served **D** against the PyTorch model:
 

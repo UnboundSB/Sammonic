@@ -68,6 +68,7 @@ from AI.chains.generator import (  # noqa: E402
 from AI.chains.memory import (  # noqa: E402
     MEMORY_GRAMMAR,
     MemoryLayer,
+    ReferenceMemory,
     parse_memory_entries,
 )
 
@@ -147,6 +148,10 @@ class ScriptResult:
     minutes_requested: float = 0.0
     chars: int = 0
     memory: Dict = field(default_factory=dict)
+    # The reference memory's final state. Kept next to the memory
+    # snapshot so a continuity failure can be diagnosed from one log:
+    # "what facts did it have" AND "what was it shown".
+    reference: Dict = field(default_factory=dict)
     stopped_early: bool = False
     stop_reason: str = ""
 
@@ -164,6 +169,7 @@ class ScriptResult:
             "stopped_early": self.stopped_early,
             "stop_reason": self.stop_reason,
             "memory": self.memory,
+            "reference": self.reference,
         }
 
 
@@ -173,13 +179,37 @@ class ScriptPipeline:
     def __init__(self, generator: GeneratorChain,
                  discriminator=None,
                  memory: Optional[MemoryLayer] = None,
+                 reference: Optional[ReferenceMemory] = None,
                  compress: bool = True,
                  state_file: Optional[str] = None):
         self.generator = generator
         self.discriminator = discriminator
         self.memory = memory if memory is not None else MemoryLayer()
+        # The local-continuity tier. The VERBATIM previous section, with
+        # a dump/clear lifecycle. See AI/chains/memory.py:ReferenceMemory.
+        self.reference = reference if reference is not None else ReferenceMemory()
         self.compress = compress
         self.state_file = state_file
+
+        # THE GENERATOR MUST READ THE SAME MEMORY LAYER THE PIPELINE
+        # WRITES.
+        #
+        # This was a real bug, and it failed SILENTLY. GeneratorChain
+        # creates its own MemoryLayer in its constructor, and the
+        # pipeline creates another one. The generator read from ITS
+        # layer (always empty) and the pipeline wrote to ITS layer. The
+        # memory block in the prompt was therefore ALWAYS empty -- while
+        # the snapshot showed a perfectly healthy buffer full of facts.
+        #
+        # The symptom is the worst kind: everything looks right. The
+        # buffer fills, the snapshot lists the facts, the items have
+        # `uses: 0` because nothing was ever read, and the model
+        # generates as if it had no memory at all.
+        #
+        # Wiring it here rather than in build_pipeline() means EVERY
+        # construction path is correct, including a caller that builds
+        # the generator and the pipeline separately.
+        self.generator.memory = self.memory
 
     # ------------------------------------------------------------ planning
     def plan(self, req: ScriptRequest) -> List[Dict]:
@@ -210,26 +240,23 @@ class ScriptPipeline:
         return plans
 
     # ---------------------------------------------------------- generation
-    def _prior_paragraph(self, previous_text: str) -> str:
-        """The last paragraph of the previous accepted section.
-
-        This is D's local continuity anchor: the paragraph most recently
-        generated before the current one. D sees it and the candidate in
-        ONE forward pass.
-        """
-        if not previous_text:
-            return ""
-        paras = [p.strip() for p in previous_text.split("\n\n") if p.strip()]
-        return paras[-1] if paras else ""
-
     def _score(self, prior: str, candidate: str):
         if self.discriminator is None:
             return None
         return self.discriminator.score_pair(prior, candidate)
 
     def _generate_one(self, req: ScriptRequest, plan: Dict,
-                      prior_tail: str) -> SectionResult:
-        """Generate one section, with the lint gate and the D gate."""
+                      reference: str) -> SectionResult:
+        """Generate one section, with the lint gate and the D gate.
+
+        `reference` is the local-continuity block: the bounded tail of
+        the previous accepted section, already handed over by
+        ReferenceMemory.clear(). It is read ONCE here and then reused
+        for every attempt, because a revision is the same generation
+        with a complaint appended -- it must see the same context the
+        first attempt saw, or the model is being asked to fix a draft
+        from a different scene.
+        """
         sreq = SectionRequest(index=plan["index"], brief=plan["brief"],
                                budget_chars=plan["budget_chars"],
                                query=plan["brief"], theme=req.theme)
@@ -242,14 +269,14 @@ class ScriptPipeline:
 
         for attempt in range(1, req.max_attempts + 1):
             result = self.generator.generate_section(
-                sreq, prior_tail=prior_tail, max_attempts=1,
+                sreq, prior_tail=reference, max_attempts=1,
                 feedback=feedback)
             text = result.text
             problems = result.problems
             blocking = [p for p in problems
                         if not p.startswith("no sound tags")]
 
-            scored = self._score(self._prior_paragraph(prior_tail), text)
+            scored = self._score(self.reference.last_paragraph, text)
             logit = scored.logit if scored else None
             probability = scored.probability if scored else None
 
@@ -339,11 +366,22 @@ class ScriptPipeline:
              f"{EFFECTIVE_CHARS_PER_SEC:.2f} chars/sec delivered)")
 
         self.memory.clear()
+        self.reference.clear_all()
         accepted_texts: List[str] = []
-        prior_tail = ""
 
         for plan in plans:
-            section = self._generate_one(req, plan, prior_tail)
+            # ---- CLEAR: hand the reference over to this section --------
+            # The previous section was dumped at the end of the last
+            # iteration. Clearing here means the reference is consumed
+            # exactly once, and a stale one cannot leak forward if a
+            # dump was skipped.
+            #
+            # It is called ONCE PER SECTION, before the attempt loop.
+            # If it were called per attempt, the second attempt -- the
+            # revision -- would generate with no continuity at all.
+            reference = self.reference.clear()
+
+            section = self._generate_one(req, plan, reference)
 
             if not section.text.strip():
                 result.stopped_early = True
@@ -352,8 +390,14 @@ class ScriptPipeline:
                 break
 
             accepted_texts.append(section.text.strip())
-            prior_tail = section.text.strip()
             result.sections.append(section)
+
+            # ---- DUMP: the decoder's output becomes the next reference -
+            # Whatever text actually went into the script is what the
+            # next section must continue. Dumping the accepted text
+            # rather than the best-attempt text is what keeps the
+            # reference and the script from diverging.
+            self.reference.dump(section.text, section_index=plan["index"])
 
             for entry in self._compress(section.text, plan["index"]):
                 try:
@@ -368,6 +412,7 @@ class ScriptPipeline:
         result.text = "\n\n".join(accepted_texts)
         result.chars = len(result.text)
         result.memory = self.memory.snapshot()
+        result.reference = self.reference.snapshot()
 
         if result.stopped_early:
             note(f"stopped early: {result.stop_reason}")
@@ -408,9 +453,19 @@ def build_pipeline(generator_base_url: str = "http://127.0.0.1:8080/v1",
     from AI.chains.generator import build_llm
 
     llm = build_llm(generator_base_url, generator_model)
-    generator = GeneratorChain(llm)
+    memory = MemoryLayer(capacity=memory_capacity, max_chars=memory_max_chars)
+    # The SAME layer goes to both. The pipeline writes into it and the
+    # generator reads out of it. ScriptPipeline also wires them
+    # together in its constructor, so this is belt and braces -- but
+    # belt and braces is the right amount of care for a failure that
+    # is invisible from the outside.
+    generator = GeneratorChain(llm, memory=memory)
     discriminator = DiscriminatorChain(endpoint=discriminator_endpoint,
                                       model=discriminator_model)
-    memory = MemoryLayer(capacity=memory_capacity, max_chars=memory_max_chars)
+    # The reference memory's bound is CONTEXT_CHARS by default -- the
+    # same number the dataset builder uses. Do not tune it separately:
+    # the chain and the dataset have to agree.
+    reference = ReferenceMemory()
     return ScriptPipeline(generator=generator, discriminator=discriminator,
-                          memory=memory, state_file=state_file)
+                          memory=memory, reference=reference,
+                          state_file=state_file)

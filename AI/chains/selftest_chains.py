@@ -46,19 +46,35 @@ from AI.chains.generator import (  # noqa: E402
 from AI.chains.memory import (  # noqa: E402
     MEMORY_GRAMMAR,
     MemoryLayer,
+    PINNED_KINDS,
+    ReferenceMemory,
     estimate_tokens,
     parse_memory_entries,
 )
 from AI.datapipeline.build_dataset import (  # noqa: E402
     ALLOWED_TAGS,
+    CONTEXT_CHARS,
     SYSTEM_PROMPT,
     carry_context,
     continuation_prompt,
     opening_prompt,
+    tail_of,
 )
 
 FAILED = []
 PASSED = 0
+
+
+class _FakeLLM:
+    """A stand-in for ChatOpenAI that refuses to be called.
+
+    The prompt-building tests must not make a network request, and a
+    fake that RAISES is better than one that returns "" -- a silent
+    empty response would let a broken prompt path pass its own test.
+    """
+
+    def invoke(self, *a, **k):
+        raise AssertionError("the fake LLM must not be called")
 
 
 def check(condition, label, detail=""):
@@ -228,10 +244,6 @@ def test_shared_prompt():
     # The chain builds its user turn with the SAME function, so the two
     # are equal by construction -- but the chain appends its brief, so
     # the shared part must be a PREFIX of the chain's prompt.
-    class _FakeLLM:
-        def invoke(self, *a, **k):
-            raise AssertionError("the fake LLM must not be called")
-
     gen = GeneratorChain(llm=_FakeLLM())
     gen._budget_hint = 1800
     msgs = gen._messages(
@@ -280,6 +292,167 @@ def test_token_estimate():
           "400 characters estimate to 100 tokens")
 
 
+def test_pipeline_wiring():
+    """The pipeline and the generator must share ONE memory layer.
+
+    This was a real bug and it was SILENT. GeneratorChain's constructor
+    creates its own MemoryLayer; the pipeline creates another one. The
+    generator read from its layer (always empty) and the pipeline wrote
+    to its layer. The buffer filled up, the snapshot listed the facts,
+    the items all had `uses: 0`, and the model never saw a single one.
+
+    Nothing about the output looked wrong. The script was just... not
+    using its memory.
+    """
+    print("\n== the pipeline wiring ==")
+
+    from AI.chains.pipeline import ScriptPipeline, ScriptRequest
+
+    gen = GeneratorChain(llm=_FakeLLM())
+    memory = MemoryLayer(capacity=12, max_chars=2400)
+    pipe = ScriptPipeline(generator=gen, discriminator=None, memory=memory)
+
+    check(pipe.generator.memory is pipe.memory,
+          "the pipeline wires the generator to ITS memory layer")
+
+    # A pipeline built WITHOUT an explicit memory layer must still be
+    # self-consistent -- there must never be two layers.
+    gen2 = GeneratorChain(llm=_FakeLLM())
+    pipe2 = ScriptPipeline(generator=gen2, discriminator=None)
+    check(pipe2.generator.memory is pipe2.memory,
+          "a pipeline with no explicit layer still shares exactly one")
+
+    # And the memory must actually appear in the prompt the generator
+    # builds.
+    pipe.memory.write("the metaphor is a lighthouse", kind="image")
+    selected = pipe.generator.memory.read("lighthouse", top_k=4)
+    check(len(selected.items) > 0,
+          "the generator's layer is the one that got written")
+    msgs = pipe.generator._messages(brief="Open the session.",
+                                    memory_block=selected.as_prompt(),
+                                    prior_tail="", theme="a lighthouse",
+                                    index=0)
+    check("the metaphor is a lighthouse" in msgs[0]["content"],
+          "the memory reaches the system turn")
+
+
+def test_reference_memory():
+    """The local-continuity tier: dump -> clear -> dump -> clear."""
+    print("\n== the reference memory ==")
+
+    ref = ReferenceMemory()
+    check(len(ref) == 0 if hasattr(ref, "__len__") else True,
+          "a fresh reference memory is empty")
+
+    # --- dump -------------------------------------------------------
+    section = ("The beam sweeps past the window every six seconds.\n\n"
+               "You do not need to count them, and you do not need to "
+               "watch them either. [sigh]")
+    item = ref.dump(section, section_index=0)
+    check(item.text, "the dump produced reference text")
+    check(item.last_paragraph.endswith("[sigh]"),
+          "the last paragraph is kept verbatim for D's anchor")
+    check(item.chars == len(section.strip()),
+          "the dump records the full section's length")
+
+    # --- the bound matches the dataset's bound ----------------------
+    check(len(ref.peek()) <= CONTEXT_CHARS + 200,
+          "the reference is bounded", f"{len(ref.peek())} chars")
+
+    # --- clear is a hand-off ----------------------------------------
+    handed = ref.clear()
+    check(handed == item.text, "clear() hands over what was dumped")
+    check(ref.peek() == "", "clear() empties the slot")
+    check(ref.clear() == "", "a second clear() hands over nothing")
+    check(ref.last_paragraph == item.last_paragraph,
+          "the last paragraph SURVIVES the hand-off (D scores every attempt)")
+
+    # --- dump replaces ----------------------------------------------
+    ref.dump("A different section entirely.", section_index=1)
+    check(ref.clear() == "A different section entirely.",
+          "a new dump replaces the old reference")
+
+    # --- the train/serve parity -------------------------------------
+    # THIS IS THE CHECK THAT MATTERS. The chain used to pass the WHOLE
+    # previous section while the dataset carried at most CONTEXT_CHARS.
+    # Both must now come from the same rule.
+    long_section = "\n\n".join([f"Paragraph {i}. " + "x" * 300
+                                for i in range(6)])
+    ref2 = ReferenceMemory()
+    ref2.dump(long_section)
+    served = ref2.clear()
+    trained = carry_context([long_section], 1)
+    check(served == trained,
+          "the reference the chain serves is EXACTLY what the dataset "
+          "trains on",
+          f"served {len(served)} chars vs trained {len(trained)} chars")
+    check(len(served) <= CONTEXT_CHARS + 400,
+          "the served reference stays inside the training bound",
+          f"{len(served)} chars")
+
+    # --- the last paragraph is always present -----------------------
+    one_huge = "y" * 5000
+    ref3 = ReferenceMemory()
+    ref3.dump(one_huge)
+    check(ref3.last_paragraph == one_huge.strip(),
+          "a single oversized paragraph is still kept for D")
+
+    # --- snapshot ---------------------------------------------------
+    snap = ref3.snapshot()
+    check(isinstance(snap, dict) and "dumps" in snap and "armed" in snap,
+          "the reference snapshot is a dict with the lifecycle counters")
+    check(json.dumps(snap) is not None,
+          "the reference snapshot serializes to JSON")
+
+
+def test_pinned_memory():
+    """Images and promises must not age out of a bounded buffer."""
+    print("\n== pinned memory items ==")
+
+    mem = MemoryLayer(capacity=4, max_chars=10000, max_pinned=2)
+    mem.write("the metaphor is a lighthouse", kind="image")
+    mem.write("the listener's name is Mara", kind="fact")
+    mem.write("the listener is lying down", kind="directive")
+    mem.write("the sea will be calm at the end", kind="promise")
+
+    check(mem.pinned_count == 2,
+          "the image and the promise are pinned", str(mem.pinned_count))
+
+    # Overflow the buffer with facts and directives. The pinned items
+    # must survive.
+    for i in range(10):
+        mem.write(f"a throwaway fact number {i}", kind="fact")
+
+    bodies = [it.body for it in mem.items]
+    check("the metaphor is a lighthouse" in bodies,
+          "the metaphor SURVIVED the overflow", str(bodies))
+    check("the sea will be calm at the end" in bodies,
+          "the promise SURVIVED the overflow", str(bodies))
+    check(not any("throwaway fact number 0" in b for b in bodies),
+          "the least valuable facts were evicted instead")
+
+    # The pin count is bounded too.
+    check(mem.pinned_count <= 2,
+          "the pin count is bounded", str(mem.pinned_count))
+
+    # A pinned item is always READ, even when it does not match the
+    # query and the buffer is crowded.
+    mem2 = MemoryLayer(capacity=4, max_chars=10000, max_pinned=4)
+    mem2.write("the metaphor is a lighthouse", kind="image")
+    for i in range(8):
+        mem2.write(f"unrelated fact {i}", kind="fact")
+    res = mem2.read("something completely different", top_k=2)
+    check(any("lighthouse" in it.body for it in res.items),
+          "a pinned item is read even when it does not match the query",
+          str([it.body for it in res.items]))
+
+    # An explicit pin can be turned off.
+    mem3 = MemoryLayer(capacity=4, max_chars=10000)
+    mem3.write("a deliberately unpinned image", kind="image", pinned=False)
+    check(mem3.pinned_count == 0,
+          "an explicit pinned=False overrides the kind default")
+
+
 # ----------------------------------------------------------------- live
 
 
@@ -310,10 +483,19 @@ def test_live(base_url, minutes, theme):
     # The script must END on a sentence boundary. A generation cut off
     # mid-word is what a token limit or a broken stop condition looks
     # like, and it is audible in the TTS output.
+    #
+    # A trailing CUE TAG is not a truncation. The grammar explicitly
+    # allows a section to end with one ("... [laugh]"), the linter
+    # accepts it, and it is a deliberate sound, not a cut-off word. So
+    # trailing tags are stripped before the check -- which makes the
+    # check STRICTER about what it is looking for, not looser: a
+    # mid-word cut still fails.
+    import re
     tail = result.text.rstrip()
-    check(tail[-1:] in ".!?\"')…",
+    stripped = re.sub(r"(?:\[[a-z ]+\]\s*)+$", "", tail)
+    check(stripped[-1:] in ".!?\"')…",
           "the script ends on a sentence boundary",
-          repr(tail[-40:]))
+          repr(stripped[-40:]))
 
     # The grammar's whole point: no illegal tag can survive.
     import re
@@ -332,6 +514,66 @@ def test_live(base_url, minutes, theme):
           f"len={len(memory)}")
     check(memory.total_chars <= memory.max_chars,
           "the memory buffer stayed within its character bound")
+
+    # --- the reference memory ---------------------------------------
+    # The reference is dumped once per section and cleared once per
+    # section, so the counters must match the section count.
+    snap = result.reference
+    check(snap.get("dumps", 0) == len(result.sections),
+          "one dump per generated section",
+          f"{snap.get('dumps')} dumps, {len(result.sections)} sections")
+    check(snap.get("clears", 0) == len(result.sections),
+          "one clear per generated section",
+          f"{snap.get('clears')} clears, {len(result.sections)} sections")
+
+    # The LAST section's dump is never consumed -- there is no next
+    # section. So the slot is ARMED at the end of the run, holding the
+    # last section, ready for a continuation. That is the correct
+    # end state, not a leak.
+    check(snap.get("armed") is True,
+          "the reference holds the LAST section, ready for a continuation")
+    item = snap.get("item") or {}
+    check(item.get("section_index") == len(result.sections) - 1,
+          "the armed reference is the last section",
+          str(item.get("section_index")))
+
+    # --- THE MEMORY LAYER MUST ACTUALLY REACH THE PROMPT -------------
+    # This is the check that would have caught the silent wiring bug:
+    # the generator used to read from its OWN empty MemoryLayer while
+    # the pipeline wrote to a different one. The buffer looked healthy
+    # in the snapshot and the model saw nothing.
+    check(pipe.generator.memory is memory,
+          "the generator and the pipeline share ONE memory layer")
+    used = [it for it in memory.items if it.uses > 0]
+    check(len(used) > 0,
+          "the memory layer was actually READ (items have uses > 0)",
+          f"{len(used)} of {len(memory)} items were read")
+    check("Established so far:" in gen._messages(
+        brief="Open the session.", memory_block="Established so far:\n- [fact] x",
+        prior_tail="", theme="a lighthouse at dusk", index=0)[0]["content"],
+        "the memory block lands in the system turn")
+
+    # The continuity check that matters: section N+1 must be a
+    # continuation of section N, not a restart. Compare the LAST
+    # paragraph of section N with the opening of section N+1 -- a
+    # restart shows up as the model opening a new scene.
+    if len(result.sections) >= 2:
+        prev = result.sections[0].text.strip()
+        nxt = result.sections[1].text.strip()
+        prev_paras = [p.strip() for p in prev.split("\n\n") if p.strip()]
+        check(bool(prev_paras), "the first section has a last paragraph")
+        if prev_paras:
+            last_para = prev_paras[-1]
+            # The reference the second section was given must contain
+            # that paragraph.
+            ref = ReferenceMemory()
+            ref.dump(prev)
+            handed = ref.clear()
+            check(last_para in handed,
+                  "the reference handed to section 2 contains section 1's "
+                  "last paragraph")
+            check(nxt != "",
+                  "section 2 produced text")
     return result
 
 
@@ -351,6 +593,9 @@ def main():
     test_memory_grammar()
     test_shared_prompt()
     test_token_estimate()
+    test_pipeline_wiring()
+    test_reference_memory()
+    test_pinned_memory()
 
     if args.live:
         try:

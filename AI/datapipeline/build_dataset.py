@@ -99,20 +99,33 @@ CONTEXT_CHARS = 700   # how much of the previous section a continuation carries
 
 
 # --------------------------------------------------------------- context
-def carry_context(sections, index, limit=CONTEXT_CHARS):
-    """The tail of the previous section, for the continuation prompt.
+def tail_of(text, limit=CONTEXT_CHARS):
+    """The last whole paragraphs of `text`, up to `limit` characters.
+
+    THIS IS THE ONE implementation of "how much of the previous section
+    do we carry". The dataset builder uses it to build the training
+    prompt; the chain's ReferenceMemory uses it to build the serving
+    prompt. They MUST agree, and the only way to guarantee that is for
+    there to be one function.
+
+    Before this existed, the chain passed the ENTIRE previous section
+    while the dataset carried at most CONTEXT_CHARS. With the default
+    section_chars of 1800, that is a 2.6x mismatch -- at the highest-
+    attention position in the prompt, which is where a train/serve
+    mismatch costs the most. The model was trained to continue from a
+    700-char tail and was served an 1800-char one.
 
     Cut on PARAGRAPH boundaries, never mid-word: a prompt that starts
     "the beam sweeps slowly a" teaches the model to continue a half
     word, and the sample no longer matches what the chain sends at
     inference time.
 
-    Returns "" for the first section, which has nothing to carry.
+    The LAST paragraph is always included, even if it alone exceeds the
+    limit. A reference that drops the most recent paragraph is worse
+    than one that is slightly too long: the last paragraph is D's
+    continuity anchor.
     """
-    if index <= 0:
-        return ""
-    previous = sections[index - 1]
-    paras = [p.strip() for p in previous.split("\n\n") if p.strip()]
+    paras = [p.strip() for p in (text or "").split("\n\n") if p.strip()]
     if not paras:
         return ""
     kept = []
@@ -125,6 +138,16 @@ def carry_context(sections, index, limit=CONTEXT_CHARS):
         if total >= limit:
             break
     return "\n\n".join(kept)
+
+
+def carry_context(sections, index, limit=CONTEXT_CHARS):
+    """The tail of the previous section, for the continuation prompt.
+
+    Returns "" for the first section, which has nothing to carry.
+    """
+    if index <= 0:
+        return ""
+    return tail_of(sections[index - 1], limit)
 
 
 # The instruction that tells the model to pick up where the carried text

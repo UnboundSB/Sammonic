@@ -1119,6 +1119,118 @@ gguf_export:
 #     of invoke.
 #
 # =============================================================================
+# G'S MEMORY: TWO TIERS, AND WHY IT IS NOT INSIDE THE TRANSFORMER
+# =============================================================================
+# SETTLED 2026-12-03.
+#
+# THE TWO TIERS
+# -------------
+#   ReferenceMemory   LOCAL. The VERBATIM previous section. dump -> clear.
+#                    Carries VOICE: sentence length, register, recurring
+#                    phrase. A compressed fact cannot carry voice.
+#   MemoryLayer       LONG-RANGE. Compressed [kind] statement facts.
+#                    Score-ranked, top-k, bounded buffer. Carries FACTS
+#                    that must survive past the point where the raw text
+#                    has scrolled out of the window.
+#
+#   A 30-minute script is ~20,000 tokens of prose. The prompt cannot
+#   hold all of it and still be useful, which is why the long-range
+#   tier exists. The local tier exists because the long-range tier
+#   alone loses the sound of the writing.
+#
+# THE REFERENCE MEMORY'S LIFECYCLE
+# --------------------------------
+#   dump(section_text)   the decoder finished; that text becomes the
+#                        reference for the NEXT section.
+#   clear()              the next generation starts; hand the reference
+#                        over and empty the slot, so a stale reference
+#                        cannot leak forward.
+#
+#   clear() IS CALLED ONCE PER SECTION, NOT ONCE PER ATTEMPT. A
+#   revision is the same generation with a complaint appended, so it
+#   must see the same context the first attempt saw. Per-attempt
+#   clearing would make every revision generate with no continuity.
+#
+#   The LAST PARAGRAPH survives the hand-off: it is D's continuity
+#   anchor, and D scores every attempt of the section.
+#
+# THE BOUND IS THE DATASET'S BOUND -- AND IT WAS A 2.6x BUG
+# ---------------------------------------------------------
+#   ReferenceMemory bounds the reference with build_dataset.tail_of(),
+#   the SAME function the dataset builder uses for the training prompt.
+#   Both use CONTEXT_CHARS (700).
+#
+#   Before this, the chain passed the ENTIRE previous section while the
+#   dataset carried at most 700 characters. With the default
+#   section_chars of 1800, that is a 2.6x train/serve mismatch, at the
+#   highest-attention position in the prompt. The model was trained to
+#   continue from a 700-char tail and was served an 1800-char one.
+#
+#   selftest_chains.py now asserts the parity directly: the reference
+#   the chain serves is EXACTLY what the dataset trains on.
+#
+# WHY IT IS NOT INSIDE THE TRANSFORMER
+# ------------------------------------
+#   - bitsandbytes quantizes every nn.Linear. A new Linear added to a
+#     4-bit QLoRA model comes out as a FROZEN RANDOM 4-bit layer, so
+#     it would need excluding from quantization AND putting in peft's
+#     modules_to_save. A training-time footgun that only shows up as
+#     "the model produces nonsense after training".
+#   - llama.cpp implements a fixed set of architectures. A novel module
+#     type has no representation in GGUF. The fallback is transformers
+#     + vLLM, which is a different serving story for a 6 GB card.
+#   - Llama 3.2 has 131,072 tokens of context. The whole 32k-char
+#     script is ~7,400 tokens. Nothing does not fit. The real problem
+#     is SELECTION, and selection is a Python problem.
+#
+#   The memory sits AFTER the encoder and BEFORE the decoder -- it
+#   decides what goes INTO the prompt. What lives inside the
+#   transformer is the residual stream; the reference memory's job is
+#   to decide what goes into that stream's prompt. Same job, one layer
+#   earlier, and it survives quantization.
+#
+# PINNED MEMORY ITEMS
+# -------------------
+#   The facts buffer is bounded, so something has to go when it
+#   overflows. Score-based eviction is right for facts: a forgotten
+#   detail is recoverable.
+#
+#   But an IMAGE is the script's metaphor. If the lighthouse drops out
+#   and section 12 describes a forest, the script has silently changed
+#   its central image -- and NOTHING in the system notices. The linter
+#   cannot see it. D scores it as a plausible continuation of its own
+#   prior paragraph. The listener hears two different scenes.
+#
+#   So image and promise items are PINNED: exempt from score-based
+#   eviction, and always included in a read. The pin count is bounded
+#   (max_pinned, default 4), and the OLDEST pinned item goes first --
+#   a script's current metaphor supersedes the one it started with.
+#
+# A SILENT BUG THAT THE REFERENCE WORK EXPOSED
+# ---------------------------------------------
+#   GeneratorChain creates a MemoryLayer in its constructor. The
+#   pipeline creates one too. THEY WERE TWO DIFFERENT OBJECTS. The
+#   generator read from its own (always empty) layer; the pipeline
+#   wrote to its own.
+#
+#   The symptom was the worst kind -- nothing looked wrong. The buffer
+#   filled up, the snapshot listed the facts, every item had uses: 0
+#   because nothing was ever read, and the model generated as if it had
+#   no memory at all.
+#
+#   ScriptPipeline.__init__ now does `self.generator.memory =
+#   self.memory`, so EVERY construction path is correct. The offline
+#   self-test asserts the identity; the live run asserts that items
+#   have uses > 0.
+#
+# MEASURED, LIVE, 4-minute script, 3 sections:
+#   "The gentle ripples caused by a lone leaf create a subtle dance"
+#       ->
+#   "The leaf that created the ripples earlier has now settled"
+#
+#   A long-range callback the memory layer actually enabled.
+#
+# =============================================================================
 # WHERE THINGS LIVE ON DISK
 # =============================================================================
 #   D:\sammonic-models\
