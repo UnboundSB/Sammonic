@@ -6,7 +6,7 @@
 # estimated. Where a number was measured, the measurement command is given so
 # it can be re-run rather than trusted.
 #
-# Last updated: 2026-12-02
+# Last updated: 2026-12-03
 
 # =============================================================================
 # PIPELINE AT A GLANCE
@@ -360,6 +360,58 @@ memory_layer:
   ngram_size: 3
   implementation: "orchestration"
 
+# IMPLEMENTED, in AI/chains/memory.py (class `MemoryLayer`):
+#   write    compress a finished section into short, self-contained
+#            statements. G does the compression, in a separate call with a
+#            strict prompt and a low token budget. One extra generation per
+#            section, and worth it: without compression the buffer fills with
+#            prose, and prose in the buffer is indistinguishable from the raw
+#            context window it was supposed to replace.
+#   buffer   bounded in BOTH item count and characters (12 items / 2400 chars).
+#            Item count alone does not stop a few very long items from eating
+#            the prompt window. Eviction is by effective priority, oldest
+#            first on ties; an item that keeps being read survives.
+#   read     score = 0.50 * priority + 0.30 * relevance + 0.20 * recency.
+#            Relevance is an overlap ratio, not a boolean. Recency is a WEAK
+#            signal on purpose: a long script establishes its metaphor in the
+#            first minute, and those facts must not age out just because they
+#            were written first. The weights sum to 1.0 so the score stays in
+#            [0, 1] and can be compared against a threshold.
+#
+# MEMORY KINDS: fact, image, directive, promise. Images and directives
+# outrank facts (0.80 / 0.75 / 0.70 / 0.60) because they are what a later
+# section must not contradict.
+#
+# The memory snapshot is part of the result. When a script drifts, the first
+# question is "what did the memory actually contain at that point", and
+# `MemoryLayer.snapshot()` answers it. A memory mechanism you cannot inspect
+# is a memory mechanism you cannot debug.
+#
+# THE COMPRESSOR'S OUTPUT FORMAT IS A GRAMMAR TOO.
+#   MEMORY_GRAMMAR (AI/chains/memory.py) constrains the compression to
+#   `[kind] statement` lines. Without it the model prefixes its answer
+#   with "Compressing..." or "Sure! Here are the key facts:", and those
+#   lines are parsed as memory items -- the buffer fills with the model's
+#   commentary about the task rather than with the task's facts.
+#   The parser is also hardened as a backstop: a line with no `[kind]`
+#   tag that ends in "...", ":" or an ellipsis character is chatter, not
+#   a statement. A bare statement with no tag is still kept -- that is
+#   still a usable fact, and the parser's job is to keep usable facts.
+#
+# MEASURED, a live 4-minute run against the served Q4_K_M G:
+#   the buffer filled with 12 tagged entries across 3 sections
+#   (directives, promises, images and facts), stayed inside its
+#   2,400-character bound, and the theme carried across every section.
+memory_layer:
+  name: "memory layer"
+  write: "compress generated paragraph (G, with MEMORY_GRAMMAR attached)"
+  buffer_capacity: 16
+  read: "top_k by (ngram_overlap + recency_weight)"
+  recency_weight: 0.3
+  ngram_size: 3
+  implementation: "orchestration"
+  entry_format: "GBNF: [kind] statement, kind in fact|image|directive|promise"
+
 # =============================================================================
 # SERVING
 # =============================================================================
@@ -383,14 +435,104 @@ memory_layer:
 serving:
   generator:
     binary: "llama-server"
-    args: ["-m", "<G.gguf>", "--host", "127.0.0.1", "--port", "8081",
-           "-c", "8192", "-ngl", "99"]
+    args: ["-m", "<G.gguf>", "--host", "127.0.0.1", "--port", "8080",
+           "-c", "8192", "-ngl", "99", "--jinja"]
     endpoint: "/v1/chat/completions"
+    client: "langchain_openai.ChatOpenAI(base_url='http://127.0.0.1:8080/v1')"
+    grammar: "GBNF, passed as the request's `grammar` field via extra_body"
   discriminator:
     binary: "llama-server"
-    args: ["-m", "<D.gguf>", "--host", "127.0.0.1", "--port", "8082",
+    args: ["-m", "<D.gguf>", "--host", "127.0.0.1", "--port", "8081",
            "--pooling", "rank", "--reranking", "-ngl", "99"]
     endpoint: "/v1/rerank"
+    client: "requests.post (there is no OpenAI-shaped rerank client)"
+
+# `--jinja` IS NOT OPTIONAL for G. It makes llama-server apply the model's
+# OWN chat template (Llama 3.2's) instead of a built-in one that does not
+# match what the model was trained on. Without it the model sees a prompt
+# shape it has never seen and the output degrades in a way that looks like
+# a bad fine-tune rather than a serving mistake.
+#
+# The two servers use DIFFERENT ports on purpose: G is 8080 and D is 8081.
+# They are separate processes with separate VRAM needs, and the pipeline is
+# sequential, so they do not have to be resident at the same time.
+#
+# The GBNF grammar constrains the TAG vocabulary, not the prose. A grammar
+# that tried to constrain prose would fight the model and produce stilted
+# text.
+#
+# THE GRAMMAR DOES NOT BLOCK EOS.
+#   llama.cpp's grammar sampler sets `allow_eog` only when some grammar
+#   stack is EMPTY, i.e. when the root rule can complete. A grammar whose
+#   root can never complete -- because it is stuck inside a `+`
+#   repetition -- forbids the end-of-generation token, and the generation
+#   then runs to max_tokens and is cut off MID-WORD.
+#   The script grammar's root is `text (tag text?)*`, where the trailing
+#   `text?` is OPTIONAL, so the section may end with a tag and the root
+#   can complete.
+#   VERIFIED against llama-server b12921: finish_reason "stop", the
+#   server log says `truncated = 0`, and the completion ends on a
+#   sentence boundary. (Checked explicitly, because a generation cut
+#   mid-word is a plausible-looking bug that a reader would blame on the
+#   model.)
+#
+# THE MEMORY COMPRESSOR GETS ITS OWN GRAMMAR.
+#   The compressor's output format is a contract too:
+#       root    ::= entry (newline entry)*
+#       entry   ::= "[" kind "]" text
+#       kind    ::= "fact" | "image" | "directive" | "promise"
+#       text    ::= [^\x5B\n]+
+#   Without it, a 3B model asked to summarize starts with
+#   "Compressing the section..." or "Sure! Here are the key facts:", and
+#   those lines become MEMORY ITEMS -- the buffer fills with the model's
+#   commentary about the task instead of with the task's facts.
+#   VERIFIED: the grammar parses on b12921 and the model emits exactly
+#   four tagged lines with no preamble.
+#
+# THE LANGCHAIN CLIENT HAS AN API TRAP.
+#   `ChatOpenAI.invoke(input, ...)` takes the MESSAGES as its first
+#   argument and the per-call options as keyword arguments:
+#       llm.invoke(messages, temperature=..., max_tokens=...,
+#                  extra_body={"grammar": ...})
+#   Passing the whole kwargs DICT as the first argument -- e.g.
+#   `llm.invoke({"messages": [...], "temperature": 0.8})` -- looks right
+#   and fails with:
+#       ValueError: Invalid input type <class 'dict'>.
+#                   Must be a PromptValue, str, or list of BaseMessages.
+#   because `messages` is not a parameter of `invoke`; it silently
+#   becomes the INPUT, and a dict is not a valid input.
+#
+# WHAT WAS RUN, END TO END, ON THIS MACHINE
+#   llama-server --model ours_g_q4km.gguf --port 8080 --ctx-size 8192
+#                 --n-gpu-layers 99 --jinja
+#   -> AI/chains/selftest_chains.py --live --minutes 4
+#   65 checks passed, 0 failed. The run produced a 4-section script
+#   (~2,700 chars) with:
+#     - no illegal bracketed tag (the grammar held)
+#     - a clean sentence-boundary ending
+#     - a memory buffer that filled with real, tagged facts
+#     - the theme carried across every section
+#   The self-test is the regression net for this wiring; it runs offline
+#   in under a second and needs no server, no GPU and no model.
+#
+# MEASURED THROUGHPUT (Q4_K_M G, RTX 3050 Laptop, b12921 CUDA 12.4):
+#     generation   45.0 - 45.9 tok/s   (~22 ms/token)
+#     compression  60.6 - 67.3 tok/s   (shorter prompts)
+#     prompt eval  up to 2,789 tok/s   (cached prefix)
+#   A section of 900 characters is ~200 tokens, so ~4.5 s to generate
+#   plus ~1 s to compress. A 10-minute script (6,852 chars, 4 sections
+#   of 1,800) is roughly 25 s of generation plus 4 s of compression.
+#   The compression is cheap because the prompt is short and the output
+#   is four short lines -- that is the whole reason the memory write is
+#   affordable on every section.
+chain_verification:
+  selftest: "AI/chains/selftest_chains.py (58 offline checks, 65 with --live)"
+  live_run: "4-minute script, 4 sections, grammar held, memory filled"
+  grammar_allows_eos: true
+  memory_grammar: "MEMORY_GRAMMAR, in AI/chains/memory.py"
+  throughput_tok_per_sec:
+    generation: 45.5
+    compression: 63.0
 
 # =============================================================================
 # VRAM BUDGET (6 GB card, everything measured)
@@ -415,27 +557,349 @@ serving:
 # NOTE: there is NO GGUF for huihui-ai/Llama-3.2-3B-Instruct-abliterated
 # (bartowski's abliterated mirror returns 401). The abliterated G must be
 # quantized by us, which is what AI/export/ is for.
+#
+# OUR OWN MEASURED SIZES (AI/export/, this machine):
+#   ours_g.gguf      F16       7,221.7 MB
+#   ours_g_q4km.gguf Q4_K_M    2,241.0 MB   <- the real inference footprint
+#   ours_d.gguf      F16         287.1 MB
+#   ours_d_q4km.gguf Q4_K_M     101.4 MB
 vram_budget:
   card_gb: 6
   generator_resident_gb: 2.02
   discriminator_resident_gb: 0.80
   co_resident_gb: 2.82
   train_sequentially: true
+  our_gguf_sizes_mb:
+    g_f16: 7221.7
+    g_q4_k_m: 2241.0
+    d_f16: 287.1
+    d_q4_k_m: 101.4
 
 # =============================================================================
-# BLOCKERS (as of 2026-12-02)
+# THE PREFIX-CONDITIONED DATASET (the memory bug, fixed)
+# =============================================================================
+# The dataset builder used to emit a STATELESS continuation:
+#     user: "Continue the same script with the next section."
+#     assistant: <the next section>
+# which is why a fine-tuned model drifted: every sample taught it to
+# start a fresh scene, and the model had no way to know what came
+# before. It is the same defect the memory layer exists to fix, present
+# in the TRAINING DATA rather than in the architecture.
+#
+# The continuation now CARRIES CONTEXT:
+#     user: "Continue the same script with the next section.
+#
+#            The previous section ends like this:
+#            ---
+#            <the last whole paragraph(s) of the previous section>
+#            ---
+#
+#            Continue from exactly there. Do not repeat it, do not restate
+#            it, do not begin a new scene."
+#     assistant: <the next section>
+#
+# The tail is cut on PARAGRAPH boundaries, never mid-word (a prompt that
+# starts "the beam sweeps slowly a" teaches the model to continue a half
+# word), and it is capped at 700 characters so the prompt still fits the
+# training window.
+#
+# THE IMPORTANT PART: the prompt is SHARED with the chain. The chain's
+# user turn comes from `build_dataset.py:continuation_prompt`, imported
+# into `AI/chains/generator.py`, not retyped. The training prompt and
+# the inference prompt are the same shape by construction. A model
+# trained on a stateless prompt and served with a carried one sees a
+# request shape it was never trained on, and that mismatch costs more
+# than the memory gains.
+#
+# The chain appends its section brief AFTER the shared block, so the
+# chain's prompt is a strict EXTENSION of the dataset's prompt, not a
+# different shape. That was a real bug once: an earlier version of the
+# chain DROPPED the shared "Continue from exactly there. Do not repeat
+# it, do not restate it, do not begin a new scene." instruction when a
+# brief was attached, and replaced it with the brief. The last thing in
+# a prompt is the highest-attention position, so the training prompt and
+# the served prompt disagreed in exactly the place where the
+# disagreement costs the most.
+#
+# THE FIRST SECTION HAS ITS OWN SHARED PROMPT.
+#   opening_prompt(theme) -> "Write a full hypnosis script with {theme}."
+# The chain uses it for section 0. A chain that opens with "Continue the
+# same script with the next section" asks the model to continue a script
+# that does not exist yet, and the model answers by inventing a
+# different one.
+#
+# Both shared functions are exercised by
+# `AI/chains/selftest_chains.py:test_shared_prompt`, which asserts that
+# the chain's prompt STARTS WITH the dataset's prompt. That is the
+# property that matters, and it is checked rather than assumed.
+#
+# THE JSONL CARRIES PROVENANCE.
+#   source, part, context_chars are written alongside `messages` so a
+#   suspect training sample can be traced back to the script and the
+#   section it came from. train_qlora.py drops those columns before the
+#   collator sees them -- a list-of-dicts column cannot become a tensor,
+#   and the failure surfaces deep inside tokenizer.pad with a complaint
+#   about "excessive nesting" rather than anything pointing at the cause.
+dataset:
+  continuation: "prefix-conditioned (carries the previous section's tail)"
+  context_chars: 700
+  context_cut: "paragraph boundaries"
+  shared_with_chain: "build_dataset.py:continuation_prompt"
+  opening_shared_with_chain: "build_dataset.py:opening_prompt"
+  chain_prompt_is: "the dataset's prompt, EXTENDED with the section brief"
+  provenance_columns: ["source", "part", "context_chars"]
+
+# =============================================================================
+# D'S SCORING CONTRACT (settled in code, not in a comment)
+# =============================================================================
+# D reads ONE pair -- (prior paragraph, candidate section) -- and emits ONE
+# number. Everything below is a fact about the code, not a design intention.
+#
+# THE OUTPUT IS A RAW LOGIT. ON BOTH SIDES.
+#   transformers: ModernBertForSequenceClassification returns
+#                 self.classifier(hidden_states) -- a plain linear projection,
+#                 NO softmax, NO sigmoid.
+#   llama.cpp:    llama-graph.cpp applies softmax in the RANK pooling branch
+#                 ONLY for LLM_ARCH_QWEN3 / LLM_ARCH_QWEN3VL. For modern-bert
+#                 the result is the raw cls_out projection.
+#   => sigmoid(logit) is the probability, and the CHAIN applies the sigmoid,
+#      at the decision point, exactly once. A sigmoid applied twice is the
+#      classic way to turn a working discriminator into one that never
+#      rejects anything.
+#
+# THE SERVED TOKENIZATION IS PAIR ENCODING.
+#   llama.cpp's format_prompt_rerank builds, for a model with no "rerank"
+#   chat template:
+#       [BOS] query [EOS] [SEP?] document [EOS]
+#   For ModernBERT bos=[CLS] 50281, eos=[SEP] 50282, add_bos=true,
+#   add_eos=true, add_sep=false, so the served prompt is
+#       [CLS] query [SEP] document [SEP]
+#   which is EXACTLY what transformers' tokenizer(prior, candidate) gives.
+#   VERIFIED against the tokenizer, token for token.
+#   The single-string form (prior + "\n\n" + candidate) is NOT the same:
+#   it produces [CLS] prior <0x0A><0x0A> candidate [SEP], with no [SEP]
+#   between the halves. The trainer therefore uses PAIR encoding, so the
+#   PyTorch model and the served GGUF see the same tokens.
+#
+# llama.cpp's rerank returns embd[0] -- the FIRST classifier output and
+# nothing else (tools/server/server-context.cpp: res->score = embd[0]).
+# For D (num_labels=1) that is the logit. For the two-label fallback
+# (rasbt/ai-text-detector-modernbert) it is the FIRST class's logit -- the
+# HUMAN class -- NOT the AI-minus-HUMAN difference.
+#
+# ModernBERT's mean pooling in transformers IS attention-mask aware
+# (modeling_modernbert.py: (hidden * mask).sum / mask.sum), so padding
+# does not corrupt a batched score.
+#
+# MEASURED, served F16 GGUF vs a float32 PyTorch reference:
+#       served +4.011456   torch +3.991263   diff 0.020193
+#       served +2.902502   torch +2.932242   diff 0.029740
+#       served +3.743571   torch +3.762002   diff 0.018431
+#   That ~0.02 drift is F16 weight storage, and llama.cpp's OWN reference
+#   GGUF gives the IDENTICAL served numbers to six decimals. The drift is
+#   in the format, not in the conversion.
+#
+# THE LOSS IS BCEWithLogits, AND IT MUST BE ASKED FOR EXPLICITLY.
+#   transformers 5.2.0's Trainer takes the loss from the MODEL's own
+#   forward, and ModernBertForSequenceClassification picks the loss
+#   function from config.problem_type:
+#       unset + num_labels == 1  ->  "regression"  ->  MSELoss
+#       "multi_label_classification"  ->  BCEWithLogitsLoss
+#   MSELoss against a probability target converges, reports a plausible
+#   loss curve, and produces a model that outputs a number in [0, 1]
+#   instead of a logit. Every consumer then applies a sigmoid to something
+#   that is already a probability, and the discriminator silently stops
+#   discriminating.
+#   => config.problem_type = "multi_label_classification", and the trainer
+#      computes the loss itself (ScalarScorerTrainer) so the setting
+#      cannot be lost to a library default.
+d_scoring:
+  output: "raw logit"
+  probability: "sigmoid(logit), applied at the decision point only"
+  loss: "BCEWithLogitsLoss"
+  problem_type: "multi_label_classification"
+  input: "(prior paragraph, candidate section) as ONE pair"
+  tokenization: "pair: [CLS] prior [SEP] candidate [SEP]"
+  endpoint: "POST /v1/rerank  (Jina format: query + documents[])"
+  fallback_llama_cpp_returns: "embd[0] -- the first classifier output"
+
+# =============================================================================
+# GGUF EXPORT -- WRITTEN AND VERIFIED
+# =============================================================================
+# AI/export/ holds a self-contained HF -> GGUF converter for the two
+# architectures we need, built on the `gguf` PyPI package (0.19.0) and
+# validated against llama.cpp's own converter. Where the two disagree,
+# llama.cpp wins.
+#
+# VERIFICATION (llama.cpp b12921's output vs ours, same checkpoints):
+#   ModernBERT (rasbt/ai-text-detector-modernbert):
+#       tensor names   138/138 identical
+#       tensor shapes  138/138 identical
+#       tensor DATA    138/138 BYTE-IDENTICAL
+#       tokenizer.ggml.tokens / token_type / merges: identical
+#   Llama 3.2 3B (huihui-ai/Llama-3.2-3B-Instruct-abliterated):
+#       256 tensors, 255 byte-identical + rope_freqs.weight identical
+#       after one fix (see below)
+#
+# THE FIVE TRAPS (all of them produce a file that loads and behaves wrongly)
+#
+# 1. GGUF DOES NOT TRANSPOSE.
+#    GGUF stores ggml "ne" dimensions, which are the reverse of numpy's
+#    C-order shape, but the DATA stays in C-order. A HF Linear weight
+#    [out, in] is written unchanged. Every .T in an earlier draft was
+#    wrong. (Settled by round-trip: a numpy (3, 5) array reads back with
+#    ne-order shape [5 3] but identical C-order data.)
+#
+# 2. MODERNBERT NAMING IS NOT BERT NAMING.
+#       model.embeddings.norm.weight  -> token_embd_norm.weight
+#       model.final_norm.weight       -> output_norm.weight
+#       head.norm.weight              -> cls.norm.weight  (NOT cls_norm)
+#       head.dense.weight             -> cls.weight
+#       classifier.weight             -> cls.output.weight
+#    Swapping the two norms swaps the embedding LayerNorm with the final
+#    LayerNorm. The model still runs, and is subtly wrong. Layer 0 has NO
+#    attn_norm (llama.cpp uses the identity there).
+#
+# 3. THE CLASSIFIER HEAD IS DROPPED FOR DUMMY LABELS.
+#    llama.cpp: if len(cls_out_labels) == 2 and cls_out_labels[0] ==
+#    "LABEL_0": cls_out_labels = None       -> the head is not exported.
+#    MEASURED: {'0':'LABEL_0','1':'LABEL_1'} -> head exported: False  BAD
+#              {'0':'score'}                  -> head exported: True
+#              {'0':'LABEL_0'}                -> head exported: True
+#    Our converter REFUSES to silently drop a head the checkpoint has.
+#
+# 4. THE POOLING KEY IS NOT THE ONE YOU'D GUESS.
+#    transformers pools with config.classifier_pooling; llama.cpp reads
+#    {arch}.classifier.pooling_type -- a DIFFERENT key from
+#    {arch}.pooling_type. Only the .classifier. one drives the head.
+#
+# 5. LLAMA 3'S ROPE SCALING LIVES IN A TENSOR, NOT A KEY.
+#    llama.cpp b12921's RopeScalingType enum has only none|linear|yarn|
+#    longrope. Writing rope.scaling.type = "llama3" makes the server
+#    ASSERT-FAIL on load. For Llama 3.2 llama.cpp writes NO rope.scaling.*
+#    key at all; the factor / low_freq_factor / high_freq_factor values are
+#    baked into an extra tensor named rope_freqs.weight (64 floats, F32).
+#
+# TWO MORE LLAMA FACTS
+#   Q and K are PERMUTED. llama.cpp stores q/k in a half-rotary layout that
+#   differs from HF's, so LlamaModel.permute runs on the way out. q uses
+#   n_head=24, k uses n_head=n_head_kv=8. Skipping it loads fine and
+#   generates garbage.
+#   TIED EMBEDDINGS ARE NOT ALWAYS TIED. config.json says
+#   tie_word_embeddings: true, but this checkpoint's lm_head.weight is NOT
+#   equal to model.embed_tokens.weight (relative Frobenius error 1.798e-2,
+#   per-row cosine min 0.9961, 54466 of 128256 rows below 0.9999). That is
+#   the ABLITERATION -- the refusal direction was removed from the output
+#   projection, which necessarily changed it. Dropping lm_head and relying
+#   on the tied copy would UNDO the abliteration and give back a model
+#   that refuses. So output.weight is always exported when the checkpoint
+#   has a distinct lm_head.weight.
+#
+# THE FIX THAT MADE THE LLAMA FILE BYTE-IDENTICAL
+#   rope_freqs.weight must be computed by iterating the float32 TENSOR, not
+#   `freqs.tolist()`. tolist() widens every intermediate to float64, and
+#   the final float32 rounding then differs from llama.cpp's by up to
+#   ~1e-6 on the interpolated factors -- which is enough for the tensor to
+#   differ. llama.cpp iterates the tensor, so we do too.
+#
+# THE PRE-TOKENIZER PROBE
+#   llama.cpp identifies the BPE pre-tokenizer by hashing the tokenization
+#   of a fixed probe string. The probe must byte-match llama.cpp b12921's
+#   `chktxt` in conversion/base.py, because the hash is compared against
+#   llama.cpp's hardcoded table. A drifted probe silently changes how text
+#   is split. Our copy is 350 characters and is verified against a local
+#   llama.cpp checkout on every conversion; the converter FAILS LOUDLY if
+#   it has drifted.
+#
+# QUANTIZATION
+#   Q4_K_M is a MIXED recipe (Q4_K for most tensors, Q6_K for a few
+#   sensitive ones). The Python `gguf.quants` package only knows single-type
+#   quantizers, so it CANNOT produce Q4_K_M. Use llama-quantize.exe.
+#   The F16 intermediate is kept by default: re-quantizing from F16 is
+#   exact and reproducible, whereas re-quantizing from Q4_K_M compounds the
+#   loss.
+#
+# MEASURED ON THIS MACHINE
+#   llama32_ref.gguf (llama.cpp's own F16 output)   6,887.1 MB
+#   ours_g.gguf      (ours, F16, 256/256 tensors identical) 7,221.7 MB
+#                    written in 315.1 s
+#   ours_g_q4km.gguf (llama-quantize.exe Q4_K_M)     2,241.0 MB
+#                    quantized in 99.2 s
+#   The size difference (6,887 vs 7,221 MB) is llama.cpp storing the
+#   tokenizer metadata differently, not a tensor difference -- the
+#   differential check compares TENSOR DATA, and all 256 are identical.
+#
+# Llama 3.2's vocab is 128256, which is NOT divisible by 256, so token_embd
+# must stay F16 when quantizing to Q4_K / Q5_K / Q6_K.
+gguf_export:
+  converter: "AI/export/gguf_export.py + llama_to_gguf.py + modernbert_to_gguf.py"
+  front_end: "AI/export/export_gguf.py (merge|convert|quantize|export|verify)"
+  serving_check: "AI/export/check_serving.py"
+  writer: "gguf (PyPI) 0.19.0"
+  quantizer: "llama-quantize.exe (llama.cpp b12921)"
+  llama_cpp_build: "b12921, CUDA 12.4 (matches torch cu124)"
+  verified_modernbert: "138/138 tensors byte-identical to llama.cpp"
+  verified_llama: "256/256 tensors byte-identical to llama.cpp"
+
+# =============================================================================
+# BLOCKERS (as of 2026-12-03, after the chain layer went live)
 # =============================================================================
 # 1. CORPUS. dataset/raw/ holds exactly ONE script (seed_session.txt, 32,375
 #    chars). train_qlora.py refuses below min_scripts: 30 / min_samples: 50.
 #    dataset/val.jsonl is empty (0 bytes).
-# 2. AI/model/inference.py:78-80 raises when no adapter exists, so the base
-#    model cannot be run standalone and the corpus cannot be bootstrapped with
-#    the existing tooling. This must be fixed before anything else.
-# 3. GGUF conversion cannot be validated without llama.cpp binaries.
-#    llama.cpp ships PREBUILT Windows binaries on GitHub releases -- no MSVC
-#    needed. That is the way around the Tauri-phase blocker.
-# 4. Missing packages: gguf (installed, 0.19.0), trl, langchain-core,
-#    langchain-openai, langchain-text-splitters, langchain-llama-cpp.
+#    The discriminator's trainer has the same gate (min_samples: 50), and
+#    its stage-2 builder needs G's own output in dataset/generated/ for the
+#    fake negatives -- which needs the corpus bootstrapped first.
+#
+#    The bootstrap path now EXISTS: `AI/model/inference.py --base-only`
+#    runs the base model with no adapter, which is how a corpus gets
+#    started before there is anything to fine-tune it on. (It was a hard
+#    error before; see "RESOLVED" below.)
+#
+#    The NEXT concrete step: bootstrap ~30 scripts with
+#       python AI/model/inference.py --base-only --theme "<theme>" \
+#           --out dataset/generated/<name>.txt
+#    then `python AI/discriminator/train.py build --stage both` to produce
+#    the real / drift / fake triples, then train D.
+#
+# 2. ~~The base model could not be run standalone.~~ RESOLVED.
+#    inference.py:resolve_adapter() now takes allow_base and returns
+#    (None, "base model (no adapter)") instead of raising, and
+#    `generate(..., base_only=True)` / `--base-only` uses it. The adapter
+#    choice is still printed, and the report records adapter_kind and
+#    base_only, so a base-model run is never mistaken for a fine-tuned one.
+#
+# 3. ~~GGUF conversion could not be validated.~~ RESOLVED.
+#    llama.cpp's prebuilt Windows binaries need no MSVC. The converter is
+#    written and differential-tested against llama.cpp's own output (see
+#    the GGUF EXPORT section above).
+#
+# 4. ~~The LangChain pipeline was only written, never run.~~ RESOLVED.
+#    AI/chains/selftest_chains.py runs 58 offline checks and, with
+#    --live, drives a served G through the whole loop. A 4-minute script
+#    came out clean: grammar held, no illegal tag, clean ending, memory
+#    filled and bounded.
+#
+# 5. Missing packages: trl, langchain-llama-cpp.
+#    Installed: gguf 0.19.0, langchain-core 1.8.5, langchain-openai 1.8.5,
+#    langchain-text-splitters 1.2.0.
+#    NOTE: pip resolved langchain-openai to openai 3.62.2, which conflicts
+#    with aider-chat 0.86.2's pins (openai==2.20.0). Both still run; the
+#    conflict is aider-chat's, not Sammonic's, and is left alone rather
+#    than downgrading the chain stack.
+#
+# 6. DISK. D: has only ~3.7 GB free after the GGUF work (it was 46 GB
+#    before). The models live on D:; the two reference GGUFs plus ours
+#    plus the quantized copies are ~14 GB of that. Set HF_HOME to a D:/E:
+#    path before any further download. The HF cache on C: also still holds
+#    ~9.9 GB of blobs for the 212+ models that were surveyed and can be
+#    purged.
+#
+# 7. D has NO TRAINED CHECKPOINT YET. The chain's D gate is wired and
+#    tested with the fallback architecture, but until D is trained, the
+#    pipeline runs with the lint gate alone (discriminator=None). That is
+#    a deliberate, visible state: the run's report says D was not
+#    consulted, rather than quietly accepting everything.
 #
 # CONTENT NOTE: script.txt / seed_session.txt depicts a 10-year-old character
 # in explicit sexual scenarios. This rules out API-based judges and

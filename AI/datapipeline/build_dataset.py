@@ -22,6 +22,36 @@ Long scripts are split into continuation samples so every sample fits a
 - first sample: user asks for the script's opening, assistant writes section 1
 - later samples: user says "continue", assistant writes next section
 Every sample is lint-validated before use.
+
+THE CONTINUATION CARRIES CONTEXT
+---------------------------------
+The continuation user turn is NOT the stateless "Continue the same script
+with the next section." it used to be. It now carries the tail of the
+previous section:
+
+    Continue the same script with the next section.
+
+    The previous section ends like this:
+    ---
+    <the last whole paragraph(s) of the previous section>
+    ---
+
+    Continue from exactly there. Do not repeat it, do not restate it, do
+    not begin a new scene.
+
+Two reasons, and the second is the important one:
+
+1. A stateless continuation teaches the model to start a fresh scene every
+   time, which is exactly the drift the memory layer exists to prevent.
+2. **The training prompt must match the inference prompt.** The chain
+   (`AI/chains/generator.py:GeneratorChain._messages`) puts the previous
+   section's tail in the user turn, and the memory layer's selected facts
+   in the system turn. A model trained on a stateless prompt and served
+   with a carried one sees a different shape of request than it was
+   trained on, and the mismatch costs more than the memory gains.
+
+The tail is cut on paragraph boundaries, never mid-word, and it is
+capped so the prompt still fits the training window.
 """
 
 import os
@@ -65,6 +95,116 @@ suggestions, then a waking close."""
 
 MAX_CHUNK = 1000     # max chars per script paragraph in training samples
 SECTION_CHARS = 5500  # chars per continuation sample (fits ~2048 tokens w/ prompt)
+CONTEXT_CHARS = 700   # how much of the previous section a continuation carries
+
+
+# --------------------------------------------------------------- context
+def carry_context(sections, index, limit=CONTEXT_CHARS):
+    """The tail of the previous section, for the continuation prompt.
+
+    Cut on PARAGRAPH boundaries, never mid-word: a prompt that starts
+    "the beam sweeps slowly a" teaches the model to continue a half
+    word, and the sample no longer matches what the chain sends at
+    inference time.
+
+    Returns "" for the first section, which has nothing to carry.
+    """
+    if index <= 0:
+        return ""
+    previous = sections[index - 1]
+    paras = [p.strip() for p in previous.split("\n\n") if p.strip()]
+    if not paras:
+        return ""
+    kept = []
+    total = 0
+    for para in reversed(paras):
+        if total and total + len(para) + 2 > limit:
+            break
+        kept.insert(0, para)
+        total += len(para) + 2
+        if total >= limit:
+            break
+    return "\n\n".join(kept)
+
+
+# The instruction that tells the model to pick up where the carried text
+# left off. It is a CONSTANT, not a per-call string, because it has to
+# appear VERBATIM in both the training samples and the chain's prompts.
+#
+# Why it matters that it is in both: the last thing in a prompt is the
+# highest-attention position. A model trained on a prompt that ends
+# "Do not repeat it, do not restate it" and served one that ends with a
+# section brief has been trained on a different shape at exactly the
+# place where the shape matters most.
+CONTINUE_INSTRUCTION = (
+    "Continue from exactly there. Do not repeat it, do not restate it, "
+    "do not begin a new scene."
+)
+
+OPENING_INSTRUCTION = "Write a full hypnosis script with {theme}."
+
+
+def opening_prompt(theme, extra=None):
+    """The user turn for the FIRST section.
+
+    Mirrors the dataset's first sample, so the model is served the same
+    prompt shape it was trained on for the opening section.
+
+    The chain appends its brief block; the dataset has no brief, so the
+    training prompt is just the instruction.
+    """
+    prompt = OPENING_INSTRUCTION.format(theme=(theme or "").strip())
+    if extra:
+        return prompt + "\n\n" + extra
+    return prompt
+
+
+def continuation_prompt(context, extra=None):
+    """The user turn for a continuation.
+
+    Mirrors `AI/chains/generator.py:GeneratorChain._messages`, so the
+    model is trained on the prompt shape it will be served. The chain's
+    prompt is THIS prompt plus its brief block -- a strict extension,
+    not a different shape.
+
+    `extra` is the chain's brief block. When it is absent the prompt is
+    exactly what the training samples use.
+
+    The shared part is the first four paragraphs:
+
+        Continue the same script with the next section.
+        <blank>
+        The previous section ends like this:
+        ---
+        <the previous section's tail>
+        ---
+        <blank>
+        Continue from exactly there. Do not repeat it, do not restate it,
+        do not begin a new scene.
+
+    and the chain appends its brief AFTER that, so the chain's prompt
+    starts with the dataset's prompt.
+    """
+    if not context:
+        # No prior text to carry. The plain instruction, so the function
+        # is total; the chain uses `opening_prompt` for the first section.
+        prompt = "Continue the same script with the next section.\n\n" \
+                 + CONTINUE_INSTRUCTION
+        if extra:
+            return prompt + "\n\n" + extra
+        return prompt
+
+    prompt = (
+        "Continue the same script with the next section.\n\n"
+        "The previous section ends like this:\n"
+        "---\n"
+        f"{context}\n"
+        "---\n\n"
+        + CONTINUE_INSTRUCTION
+    )
+    if extra:
+        return prompt + "\n\n" + extra
+    return prompt
 
 
 # ----------------------------------------------------------------- linting
@@ -166,19 +306,21 @@ def build(raw_dir=None):
         sections = split_sections(text)
         theme = derive_theme(text)
         for i, sec in enumerate(sections):
+            context = carry_context(sections, i)
             if i == 0:
                 msgs = [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Write a full hypnosis script with {theme}."},
+                    {"role": "user", "content": opening_prompt(theme)},
                     {"role": "assistant", "content": sec},
                 ]
             else:
                 msgs = [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": "Continue the same script with the next section."},
+                    {"role": "user", "content": continuation_prompt(context)},
                     {"role": "assistant", "content": sec},
                 ]
-            samples.append({"source": name, "part": i + 1, "messages": msgs})
+            samples.append({"source": name, "part": i + 1,
+                            "context_chars": len(context), "messages": msgs})
 
     print(f"Scripts: {len(raw_files)} | rejected: {len(rejected)} | samples: {len(samples)}")
 
@@ -188,7 +330,23 @@ def build(raw_dir=None):
     for path, rows in ((TRAIN_JSONL, train), (VAL_JSONL, val)):
         with open(path, "w", encoding="utf-8") as f:
             for r in rows:
-                f.write(json.dumps({"messages": r["messages"]}, ensure_ascii=False) + "\n")
+                # The provenance fields (source, part, context_chars) are
+                # written for DEBUGGING: when a training sample looks
+                # wrong, the first question is which script and which
+                # section it came from, and "the seventh line of an
+                # anonymous JSONL" is not an answer.
+                #
+                # train_qlora.py drops these columns before the
+                # collator sees them -- a list-of-dicts column cannot
+                # become a tensor, and the failure surfaces deep inside
+                # tokenizer.pad with a complaint about "excessive
+                # nesting" rather than anything pointing at the cause.
+                f.write(json.dumps({
+                    "messages": r["messages"],
+                    "source": r.get("source"),
+                    "part": r.get("part"),
+                    "context_chars": r.get("context_chars"),
+                }, ensure_ascii=False) + "\n")
     print(f"train: {len(train)} -> {TRAIN_JSONL}")
     print(f"val:   {len(val)} -> {VAL_JSONL}")
     if rejected:

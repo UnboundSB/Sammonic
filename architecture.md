@@ -368,7 +368,105 @@ export it to GGUF, free the VRAM, then train G.
 - A score below threshold rejects the section and triggers regeneration (max 3 attempts).
 - Served by a second `llama-server` with `--pooling rank --reranking`, answering `POST /v1/rerank`.
 
-### 8.3 Session renderer (`generate.py`)
+**The score is a raw logit, on both sides.** transformers' `ModernBertForSequenceClassification`
+returns a plain linear projection (no softmax, no sigmoid); llama.cpp applies a softmax in the
+RANK pooling branch only for Qwen3/Qwen3VL, so modern-bert returns the raw `cls_out`
+projection. `sigmoid(logit)` is the probability, and the chain applies the sigmoid **at the
+decision point, exactly once**.
+
+**The served tokenization is pair encoding.** llama.cpp's rerank endpoint builds
+`[CLS] query [SEP] document [SEP]` for ModernBERT — exactly `tokenizer(prior, candidate)`.
+The single-string form `prior + "\n\n" + candidate` is a *different* token sequence, so the
+trainer uses pair encoding and the trained model and the served model agree. Verified
+token-for-token against the tokenizer, not assumed.
+
+**The loss must be asked for explicitly.** transformers 5.2.0's Trainer takes the loss from
+the model's own forward, and `ModernBertForSequenceClassification` picks the loss function
+from `config.problem_type`: unset with `num_labels=1` silently means **MSELoss**, not
+BCEWithLogits. MSELoss against a probability target converges, reports a plausible loss
+curve, and produces a model that outputs a number in [0, 1] instead of a logit — and every
+consumer then applies a sigmoid to something that is already a probability. So
+`problem_type = "multi_label_classification"`, and the trainer computes the loss itself.
+
+### 8.3 The chain layer (`AI/chains/`)
+
+| file | role |
+|---|---|
+| `memory.py` | G's memory layer: `MemoryLayer`, write → buffer → read |
+| `generator.py` | G over `llama-server`'s OpenAI-compatible chat endpoint |
+| `discriminator.py` | D over `llama-server`'s `/v1/rerank` endpoint |
+| `pipeline.py` | the loop: memory read → generate → lint → score → revise → memory write |
+| `selftest_chains.py` | 58 offline checks + an optional live run against a served G |
+
+G and D run as **two separate `llama-server` processes on two ports** (8080 and 8081),
+because they are different architectures and llama.cpp exposes different endpoints for them.
+`--jinja` is required on G's server (it applies the model's own chat template) and
+`--pooling rank --reranking` is required on D's (it attaches the classifier head and enables
+`/v1/rerank`).
+
+**Two GBNF grammars, not one.** The script's cue tags are enforced by a grammar attached to
+the generation request, and the memory compressor's output format (`[kind] statement`) is
+enforced by a second one. Without the second, the model answers a compression request with
+"Compressing…" or "Here are the key facts:", and those lines become *memory items* — the
+buffer fills with commentary about the task instead of with the task's facts.
+
+**A grammar that cannot complete forbids EOS.** llama.cpp only allows the end-of-generation
+token when the root rule can complete. A grammar stuck inside a `+` repetition can never
+complete, so the generation runs to `max_tokens` and is cut off mid-word. The script
+grammar's root is `text (tag text?)*` — the trailing `text?` is optional, so the root can
+complete. Verified: `finish_reason: "stop"`, `truncated = 0`, clean sentence-boundary ending.
+
+**The memory layer is orchestration, not new weights.** It has three parts:
+
+- **write** — compress a finished section into short, self-contained statements. G does the
+  compression, in a separate call with a strict prompt and `MEMORY_GRAMMAR` attached.
+  Without it the buffer fills with prose, and prose in the buffer is indistinguishable from
+  the raw context window it was supposed to replace.
+- **buffer** — bounded in *both* item count and characters (12 items / 2400 chars). Item
+  count alone does not stop a few very long items from eating the prompt window. Eviction is
+  by effective priority; an item that keeps being read survives.
+- **read** — `0.50 × priority + 0.30 × relevance + 0.20 × recency`, top-k. Recency is a weak
+  signal on purpose: a long script establishes its metaphor in the first minute, and those
+  facts must not age out just because they were written first.
+
+The reason it is not inside the transformer is in [`AI/MODELS.md`](AI/MODELS.md): bitsandbytes
+quantizes every `nn.Linear` (new params would be frozen random 4-bit layers), a novel module
+type has no representation in llama.cpp, and Llama 3.2's 131k context already fits a whole
+script — so the problem is **selection**, not capacity.
+
+**The training prompt and the served prompt are the same prompt.** The dataset builder and
+the chain both build their user turn from `build_dataset.py:opening_prompt` (section 0) and
+`build_dataset.py:continuation_prompt` (later sections). The chain's prompt is the dataset's
+prompt *extended* with the section brief — a strict prefix relationship, asserted by the
+self-test. A model trained on a stateless "continue" prompt and served a carried one sees a
+request shape it was never trained on, and that mismatch costs more than the memory gains.
+Because the last thing in a prompt is the highest-attention position, the shared "continue
+from exactly there" instruction has to come *before* the brief, not be replaced by it.
+
+**Verified end to end.** A 4-minute script against the served Q4_K_M G: 4 sections, the
+grammar held, no illegal tag, a clean ending, the memory buffer filled with tagged facts
+and stayed inside its bound, and the theme carried across every section.
+
+### 8.4 GGUF export (`AI/export/`)
+
+A self-contained HF → GGUF converter for the two architectures we need, built on the `gguf`
+PyPI package and **validated against llama.cpp's own converter**:
+
+| model | result |
+|---|---|
+| ModernBERT (`rasbt/ai-text-detector-modernbert`) | 138/138 tensors **byte-identical** to llama.cpp's output |
+| Llama 3.2 3B (`huihui-ai/…-abliterated`) | 256/256 tensors **byte-identical** to llama.cpp's output |
+
+`AI/export/check_serving.py` goes one step further and proves the *served* scores match the
+PyTorch model's, on the same pairs, in the same tokenization — the test that catches a
+missing permute, a transposed tensor, or a sigmoid applied on one side only.
+
+Quantization is done by `llama-quantize.exe`, because `Q4_K_M` is a **mixed** recipe (Q4_K +
+Q6_K) that the Python `gguf.quants` package cannot produce. Measured here: G's F16 file is
+7,221.7 MB, its Q4_K_M file is 2,241.0 MB (99.2 s to quantize); D's are 287.1 MB and
+101.4 MB.
+
+### 8.5 Session renderer (`generate.py`)
 Per-paragraph pipeline: load reference clip → generate → trim silence → LUFS-normalize (−23) → stitch with 0.35 s gaps → peak-guard → WAV → ffmpeg MP3 (24 kHz mono, ~70 kbps).
 **Budget:** ~27 s of audio per 600-char chunk; a 32k-char script ≈ 24 min.
 **Measured rate:** 32,375 chars → 1,417.29 s rendered ⇒ **22.84 chars/sec at tempo 1.0**
@@ -392,6 +490,10 @@ Per-paragraph pipeline: load reference clip → generate → trim silence → LU
 | 2 | Lit 3 frontend (all five panels) | **done and type-checked** — `tsc --noEmit` clean, production bundle built |
 | 2 | QLoRA training script + config | in progress |
 | 2 | Dataset collection to 150+ scripts | **blocked** — 1 script available; gate at 30 |
+| 2 | GGUF export tooling (`AI/export/`) | **done and verified** — byte-identical to llama.cpp for both architectures |
+| 2 | LangChain pipeline (`AI/chains/`) | **done and verified live** — memory layer, generator, discriminator, pipeline; 58 offline + 7 live checks |
+| 2 | Prefix-conditioned dataset (`AI/datapipeline/build_dataset.py`) | **done** — continuations carry the previous section's tail; the dataset and the chain share one prompt |
+| 2 | Discriminator trainer (`AI/discriminator/train.py`) | **done, not yet run** — blocked on the corpus |
 | 3 | Inference harness for the script writer | in progress |
 | 4 | Tauri shell | **blocked** — no Rust, no MSVC on the target machine |
 | 5 | Merge → GGUF export for a portable script writer | blocked on training |
@@ -415,10 +517,26 @@ Every claim in the table above was checked by running it, not by inspection:
   16.6 minutes wall clock, and the project's existing `output.mp3` was left
   untouched because the job writes to a scratch path.
 - The frontend compiles and builds with strict TypeScript.
+- **The GGUF converter reproduces llama.cpp's output exactly.** ModernBERT: 138/138 tensors
+  byte-identical, tokenizer arrays identical. Llama 3.2 3B: 256/256 tensors byte-identical
+  (including `rope_freqs.weight`, after one float32-vs-float64 fix). The only differences
+  are the cosmetic `general.name` / `general.basename` / `general.size_label` strings, which
+  llama.cpp derives from the Hugging Face model card over the network.
+- **The served GGUF and the PyTorch model agree.** `AI/export/check_serving.py` runs the same
+  (prior, candidate) pairs through `POST /v1/rerank` and through transformers and compares.
+  Our file and llama.cpp's own reference file produce **identical served scores to six
+  decimals** (+4.011456 / +2.902502 / +3.743571), and both sit ~0.02 from the float32
+  PyTorch reference — that residual is F16 weight storage, not conversion error.
+- **The chain layer runs end to end against a served G.** `AI/chains/selftest_chains.py`
+  passes 58 offline checks without a server, and with `--live` it drove a 4-minute script
+  through the whole loop: 4 sections, the GBNF grammar held, no illegal tag, a clean
+  sentence-boundary ending, a memory buffer that filled with tagged facts and stayed inside
+  its bound, and the theme carried across every section.
+- **Both GBNF grammars parse on llama-server b12921**, and the server reports
+  `finish_reason: "stop"` with `truncated = 0` — the grammar does not forbid EOS.
 
-Not verified, and why: a real QLoRA run (needs peft/bitsandbytes/accelerate and
-a GPU session long enough to watch it), and anything in a browser that has not
-been driven by an automation tool.
+Not verified, and why: a real QLoRA run and a real discriminator training run (both need a
+corpus), and anything in a browser that has not been driven by an automation tool.
 
 ---
 

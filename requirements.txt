@@ -45,6 +45,13 @@ gguf>=0.19
 # G is served by llama-server behind an OpenAI-compatible endpoint, so
 # langchain-openai talks to it with a base_url. langchain-core is the
 # Runnable contract; langchain-text-splitters handles the corpus windowing.
+#
+# INSTALLED VERSIONS (2026-12-03): langchain-core 1.8.5,
+# langchain-openai 1.8.5, langchain-text-splitters 1.2.0.
+# pip resolved langchain-openai to openai 3.62.2, which conflicts with
+# aider-chat 0.86.2's pin (openai==2.20.0). Both still run; the conflict is
+# aider-chat's, not Sammonic's, and is left alone rather than downgrading
+# the chain stack.
 langchain-core>=0.3
 langchain-openai>=0.2
 langchain-text-splitters>=0.3
@@ -70,3 +77,27 @@ langchain-text-splitters>=0.3
 #     The discriminator therefore trains in bf16, not 4-bit.
 #   - fp16 overflows to NaN at long context. Always bf16.
 #   - LoRA targets are ["Wqqv", "Wo", "Wi"], not Qwen's q_proj/gate_proj.
+#
+# The MODERNBERT LOSS TRAP, measured in transformers 5.2.0:
+#   ModernBertForSequenceClassification picks its loss from
+#   config.problem_type. With num_labels=1 and problem_type UNSET it
+#   silently uses MSELoss, not BCEWithLogits. MSELoss against a
+#   probability target converges and produces a model that outputs a
+#   number in [0, 1] instead of a logit -- and every consumer then
+#   applies a sigmoid to something that is already a probability.
+#   => config.problem_type = "multi_label_classification", and the
+#      trainer computes the loss itself. See AI/discriminator/train.py.
+#
+# The MODERNBERT EXPORT TRAP:
+#   llama.cpp DROPS the classifier head when config.id2label is the
+#   dummy two-label pair {'0':'LABEL_0','1':'LABEL_1'}. A headless
+#   discriminator scores nothing. Use a single real label:
+#   id2label = {"0": "score"}.
+#
+# The MODERNBERT TOKENIZATION TRAP:
+#   llama.cpp's /v1/rerank builds [CLS] query [SEP] document [SEP] for
+#   ModernBERT. That is transformers' PAIR encoding
+#   (tokenizer(prior, candidate)), NOT the single-string form
+#   (prior + "\n\n" + candidate). The discriminator trainer uses pair
+#   encoding so the trained model and the served model see the same
+#   tokens.

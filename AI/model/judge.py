@@ -138,6 +138,102 @@ def parse_verdict(text):
     }
 
 
+# The rubric verdicts, collapsed into a soft target in [0, 1].
+#
+# This is the label function for the discriminator's stage 1 (rubric
+# distillation). BCEWithLogits takes a soft target natively, so a
+# section that is "mostly fine" can be labelled 0.8 instead of being
+# forced into a 0/1 bucket -- which is what lets the model learn an
+# ordering instead of a cliff.
+VERDICT_SCORE = {"GOOD": 1.0, "FIX": 0.5, "BAD": 0.0}
+
+# How much each rubric axis costs.
+REPEAT_PENALTY = 0.05       # per filler paragraph
+REPEAT_PENALTY_CAP = 0.30
+AXIS_PENALTY = 0.20         # SPECIFIC: NO, or SHAPE: NO
+
+
+def verdict_to_score(parsed):
+    """Map a parsed verdict to a soft label in [0, 1].
+
+    A malformed verdict -- the model echoed the template, or answered
+    nothing -- counts as BAD. That matches `judge()`, which already
+    treats a judge that returns the shape of an answer without the
+    answer as a failure rather than a pass.
+    """
+    verdict = (parsed or {}).get("verdict")
+    if verdict not in VERDICT_SCORE:
+        return 0.0
+
+    score = VERDICT_SCORE[verdict]
+
+    repeats = (parsed or {}).get("repeats") or 0
+    if repeats > 0:
+        score -= min(REPEAT_PENALTY_CAP, REPEAT_PENALTY * repeats)
+
+    if (parsed or {}).get("specific") == "NO":
+        score -= AXIS_PENALTY
+    if (parsed or {}).get("shape") == "NO":
+        score -= AXIS_PENALTY
+
+    return max(0.0, min(1.0, score))
+
+
+class RubricJudge:
+    """The rubric judge, loaded once and reused over many sections.
+
+    `judge()` below is the one-shot CLI version: it loads the model,
+    judges one file, prints a report, and exits. This class is the
+    reusable version, for the discriminator's stage 1, which has to
+    judge every section of every script and must not reload a 3B model
+    for each one.
+    """
+
+    def __init__(self, model_id=None, max_new_tokens=400,
+                 max_input_tokens=8192):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.torch = torch
+        self.model_id = model_id or DEFAULT_MODEL
+        self.max_new_tokens = int(max_new_tokens)
+        self.max_input_tokens = int(max_input_tokens)
+
+        self.tok = AutoTokenizer.from_pretrained(self.model_id)
+        if self.tok.pad_token is None:
+            self.tok.pad_token = self.tok.eos_token
+        self.model = AutoModelForCausalLM.from_pretrained(
+            self.model_id,
+            dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32)
+        self.model.eval()
+
+    def answer(self, text):
+        """The judge's raw answer for one piece of text."""
+        messages = [
+            {"role": "system", "content": load_rubric()},
+            {"role": "user", "content": "Judge this script.\n\n" + text},
+        ]
+        prompt = self.tok.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True)
+        inputs = self.tok(prompt, return_tensors="pt", truncation=True,
+                          max_length=self.max_input_tokens).to(self.model.device)
+        with self.torch.no_grad():
+            out_ids = self.model.generate(
+                **inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
+                temperature=None, top_p=None, top_k=None,
+                pad_token_id=self.tok.eos_token_id)
+        return self.tok.decode(out_ids[0][inputs["input_ids"].shape[1]:],
+                               skip_special_tokens=True).strip()
+
+    def score(self, text):
+        """Judge one piece of text. Returns the parsed verdict plus the raw
+        answer."""
+        raw = self.answer(text)
+        parsed = parse_verdict(raw)
+        parsed["raw"] = raw
+        return parsed
+
+
 def dry_run():
     print("== DRY RUN (no weights loaded) ==")
     problems = []

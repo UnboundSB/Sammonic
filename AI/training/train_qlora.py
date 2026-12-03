@@ -457,12 +457,18 @@ def train(config_path, resume=None):
     # list-of-dicts column cannot become a tensor -- it would fail deep inside
     # tokenizer.pad with a complaint about "excessive nesting" rather than
     # anything pointing at this line.
-    drop_cols = [c for c in ("messages", "source", "part")
+    #
+    # "context_chars" is here because build_dataset.py writes it alongside
+    # "source" and "part" as provenance. It is a plain int and would pad
+    # without complaint, but it is not a training input either, and a
+    # column that is silently fed to the model is worse than one that is
+    # explicitly dropped.
+    drop_cols = [c for c in ("messages", "source", "part", "context_chars")
                  if c in train_ds.column_names]
     if drop_cols:
         train_ds = train_ds.remove_columns(drop_cols)
     if val_path.exists():
-        vdrop = [c for c in ("messages", "source", "part")
+        vdrop = [c for c in ("messages", "source", "part", "context_chars")
                  if c in val_ds.column_names]
         if vdrop:
             val_ds = val_ds.remove_columns(vdrop)

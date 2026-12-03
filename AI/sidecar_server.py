@@ -50,6 +50,7 @@ AI_DIR = ROOT / "AI"
 LOG_DIR = AI_DIR / "logs"          # job stdout/stderr, git-ignored
 DATAPIPE_DIR = AI_DIR / "datapipeline"
 TRAIN_SCRIPT = AI_DIR / "training" / "train_qlora.py"
+EXPORT_SCRIPT = AI_DIR / "export" / "export_gguf.py"
 GEN_SCRIPT = ROOT / "generate.py"
 
 HOST = os.environ.get("SAMMONIC_HOST", "127.0.0.1")
@@ -424,6 +425,73 @@ def route_generate(payload):
     return {"job": job.id, "script": str(script_path), "reference": str(ref_path)}
 
 
+# ------------------------------------------------------------------ export
+# GGUF export. Conversion and quantization are CPU and disk work -- they
+# read safetensors and write a file -- so this route does NOT take the GPU
+# lock. It can run while a training job holds the card, which is the point:
+# exporting D is how D's VRAM gets freed before G is trained.
+
+def route_export(payload):
+    model = (payload or {}).get("model")
+    if not model:
+        raise HttpError(400, "'model' is required (the HF checkpoint to export)")
+    model_path = Path(model)
+    if not model_path.is_absolute():
+        model_path = ROOT / model_path
+    if not model_path.exists():
+        raise HttpError(400, f"model not found: {model_path}")
+    if not EXPORT_SCRIPT.exists():
+        raise RuntimeError(f"export script not found: {EXPORT_SCRIPT}")
+
+    arch = (payload or {}).get("arch") or "auto"
+    if arch not in ("auto", "llama", "modern-bert"):
+        raise HttpError(400, "'arch' must be auto, llama or modern-bert")
+    qtype = (payload or {}).get("qtype") or "Q4_K_M"
+
+    argv = [
+        sys.executable, str(EXPORT_SCRIPT), "export",
+        "--model", str(model_path),
+        "--arch", arch,
+        "--qtype", qtype,
+    ]
+    out = (payload or {}).get("out")
+    if out:
+        out_path = Path(out)
+        if not out_path.is_absolute():
+            out_path = (ROOT / out_path).resolve()
+        argv += ["--out", str(out_path)]
+    if (payload or {}).get("skip_convert"):
+        argv += ["--skip-convert"]
+
+    job = _start_job("export", argv, ROOT,
+                     {"model": str(model_path), "arch": arch,
+                      "qtype": qtype}, needs_gpu=False)
+    return {"job": job.id, "model": str(model_path), "arch": arch,
+            "qtype": qtype}
+
+
+def route_export_verify(payload):
+    gguf = (payload or {}).get("gguf")
+    if not gguf:
+        raise HttpError(400, "'gguf' is required")
+    gguf_path = Path(gguf)
+    if not gguf_path.is_absolute():
+        gguf_path = ROOT / gguf_path
+    if not gguf_path.exists():
+        raise HttpError(400, f"gguf not found: {gguf_path}")
+    if not EXPORT_SCRIPT.exists():
+        raise RuntimeError(f"export script not found: {EXPORT_SCRIPT}")
+
+    argv = [sys.executable, str(EXPORT_SCRIPT), "verify", "--in", str(gguf_path)]
+    expect = (payload or {}).get("expect_arch")
+    if expect in ("llama", "modern-bert"):
+        argv += ["--expect-arch", expect]
+
+    job = _start_job("export", argv, ROOT, {"gguf": str(gguf_path)},
+                     needs_gpu=False)
+    return {"job": job.id, "gguf": str(gguf_path)}
+
+
 # ---------------------------------------------------------------- editing
 # The editing core. These routes are what make the C++ piece table reachable
 # from the UI before the Rust toolchain exists: no koffi, no Node addon, just
@@ -629,6 +697,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(202, job)
                 if path == "/generate":
                     job = route_generate(body)
+                    return self._send(202, job)
+                if path == "/export":
+                    job = route_export(body)
+                    return self._send(202, job)
+                if path == "/export/verify":
+                    job = route_export_verify(body)
                     return self._send(202, job)
                 m = re.fullmatch(r"/job/([A-Za-z0-9_.\-]+)/cancel", path)
                 if m:

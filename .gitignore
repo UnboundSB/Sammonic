@@ -2,6 +2,8 @@
 script.txt
 hypnosis_script.txt
 dataset/raw/
+dataset/generated/
+dataset/discriminator/
 dataset/train.jsonl
 dataset/val.jsonl
 dataset/rejected/
@@ -47,12 +49,14 @@ cmake-build-*/
 # ---- Model checkpoints / training output ----
 *.safetensors
 *.bin
+*.gguf
 adapters/
 output_model/
 
 # ---- Sidecar runtime output ----
 AI/logs/
 AI/training/events.jsonl
+AI/discriminator/events.jsonl
 
 # ---- OS / editor ----
 .DS_Store

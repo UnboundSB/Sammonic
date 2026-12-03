@@ -52,6 +52,21 @@ dtype: "bfloat16"
 # threshold; a probability distribution would need an extra decision rule.
 num_labels: 1
 
+# THE LOSS. THIS MUST BE SET EXPLICITLY.
+# ModernBertForSequenceClassification chooses its loss from
+# `config.problem_type`:
+#     unset + num_labels == 1  ->  "regression"  ->  MSELoss
+#     "multi_label_classification"  ->  BCEWithLogitsLoss
+# MSELoss against a probability target converges, reports a plausible
+# loss curve, and produces a model that outputs a number in [0, 1]
+# instead of a logit. Every consumer then applies a sigmoid to
+# something that is already a probability, and the discriminator
+# silently stops discriminating.
+# The trainer ALSO computes the loss explicitly (ScalarScorerTrainer),
+# so this setting is belt and braces -- and it is what makes the saved
+# checkpoint carry the right setting for any other trainer.
+problem_type: "multi_label_classification"
+
 # 2048. D scores (prior paragraph + candidate section) as one pair, which is
 # ~1,700 tokens for a 5,500-char section. 2048 covers that with headroom.
 #
@@ -115,12 +130,25 @@ lora_target_modules:
 modules_to_save:
   - "classifier"
 
+# LoRA hyper-parameters. Only consulted when train_mode is "lora".
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+
+# The optimizer. paged_adamw_8bit keeps the optimizer states in CPU
+# memory when the card is full. It does NOT use the 4-bit Linear path
+# that is broken for ModernBERT in this environment, so it is safe.
+# The trainer falls back to adamw_torch if bitsandbytes is unavailable.
+optim: "paged_adamw_8bit"
+
 learning_rate: 1.0e-5          # full fine-tune of a 395M encoder
 lr_scheduler_type: "cosine"
 warmup_ratio: 0.03
 weight_decay: 0.01
 num_train_epochs: 3
 max_grad_norm: 1.0
+logging_steps: 5
+save_strategy: "epoch"
 
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 16   # effective batch 16
@@ -141,6 +169,8 @@ gradient_checkpointing: true
 #
 # The stage-1 teacher is G itself (AI/model/judge.py:base_model_id), not an
 # API model -- the corpus content guarantees API hard refusal.
+# `teacher_model` overrides which model judges; empty means "use G".
+teacher_model: null
 training:
   stage1:
     source: "rubric_verdicts"
@@ -163,12 +193,57 @@ training:
 #     prior + section      tok= 1701  score=+0.1553   <- joint scoring works
 #     candidate alone      tok= 1236  score=+0.0728
 #
-# The separator must be a blank line, matching the script's paragraph
-# delimiter, so the pair reads as one continuous passage.
+# THE TOKENIZATION IS PAIR ENCODING, NOT A CONCATENATION.
+#
+# llama.cpp's /v1/rerank builds, for a model with no "rerank" chat template:
+#     [BOS] query [EOS] [SEP?] document [EOS]
+# For ModernBERT (bos=[CLS] 50281, eos=[SEP] 50282, add_bos=true,
+# add_eos=true, add_sep=false) that resolves to:
+#     [CLS] query [SEP] document [SEP]
+# which is EXACTLY what transformers' tokenizer(prior, candidate) gives.
+# VERIFIED against the tokenizer, token for token.
+#
+# The single-string form (prior + "\n\n" + candidate) is NOT the same:
+# it produces [CLS] prior <0x0A><0x0A> candidate [SEP], with no [SEP]
+# between the halves. The trainer therefore uses PAIR encoding
+# (train.py: tokenizer(row["text"], row["text_pair"], ...)), so the
+# PyTorch model and the served GGUF see the same tokens.
+#
+# There is no separator to configure, and there must not be one.
 score_input:
-  separator: "\n\n"
+  encoding: "pair"
+  form: "tokenizer(prior, candidate)"
   include_prior_paragraph: true
   include_memory_items: true
+
+# THE OUTPUT IS A RAW LOGIT, ON BOTH SIDES.
+#   transformers: ModernBertForSequenceClassification returns
+#                 self.classifier(hidden_states) -- a plain linear projection,
+#                 NO softmax, NO sigmoid.
+#   llama.cpp:    llama-graph.cpp applies a softmax in the RANK pooling
+#                 branch ONLY for LLM_ARCH_QWEN3 / LLM_ARCH_QWEN3VL, so
+#                 modern-bert returns the raw cls_out projection.
+#   => sigmoid(logit) is the probability, and the CHAIN applies the sigmoid
+#      at the decision point, exactly once. A sigmoid applied twice is the
+#      classic way to turn a working discriminator into one that never
+#      rejects anything.
+#
+# llama.cpp's rerank returns embd[0] -- the FIRST classifier output and
+# nothing else. For D (num_labels=1) that is the logit. For the
+# two-label fallback (rasbt/ai-text-detector-modernbert) it is the FIRST
+# class's logit -- the HUMAN class -- NOT the AI-minus-HUMAN difference.
+#
+# MEASURED, served F16 GGUF vs a float32 PyTorch reference:
+#     served +4.011456   torch +3.991263   diff 0.020193
+#     served +2.902502   torch +2.932242   diff 0.029740
+#     served +3.743571   torch +3.762002   diff 0.018431
+# That ~0.02 drift is F16 weight storage. llama.cpp's OWN reference GGUF
+# gives the IDENTICAL served numbers to six decimals, so the drift is in
+# the format, not in the conversion.
+output:
+  kind: "raw_logit"
+  probability: "sigmoid(logit), applied at the decision point only"
+  llama_cpp_returns: "embd[0] -- the first classifier output"
 
 # Threshold for accept/reject. Calibrated after training, not guessed; this
 # is the starting point for the calibration sweep.
@@ -190,8 +265,16 @@ events_file: "AI/discriminator/events.jsonl"
 #   1. write id2label = {"0": "score"}  (else the head is dropped)
 #   2. write the pooling type explicitly (else it defaults to mean and
 #      scores differ from the PyTorch model)
+#
+# MEASURED SIZES (AI/export/, this machine):
+#     d_f16        287.1 MB
+#     d_q4_k_m     101.4 MB
+# The converter's output is byte-identical to llama.cpp's own: 138/138
+# tensors, and the tokenizer arrays (tokens, token_type, merges) match
+# exactly. Our file and llama.cpp's file serve IDENTICAL scores.
 gguf:
   out_dir: "AI/discriminator/gguf"
   quantize: ["Q4_K_M", "Q8_0"]
   serve_flags: ["--pooling", "rank", "--reranking"]
   endpoint: "/v1/rerank"
+  verified: "138/138 tensors byte-identical to llama.cpp's own conversion"

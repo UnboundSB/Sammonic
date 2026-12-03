@@ -52,10 +52,19 @@ class InferenceError(RuntimeError):
 
 
 # ------------------------------------------------------------------ checks
-def resolve_adapter(explicit=None):
+def resolve_adapter(explicit=None, allow_base=False):
     """Prefer an explicitly passed adapter, then merged weights, then the
     newest single adapter directory. Pointing at a stale adapter silently
-    produces yesterday's voice, so the choice is printed."""
+    produces yesterday's voice, so the choice is printed.
+
+    With `allow_base`, a missing adapter is not an error: the base model
+    is returned instead, as `(None, "base model (no adapter)")`. That is
+    how the corpus gets bootstrapped -- the base model has to be able to
+    write something before there is anything to fine-tune it on. It is
+    opt-in, because a base model that silently stands in for a
+    fine-tuned one produces scripts in the wrong voice, and the caller
+    has to be the one who decides that is acceptable.
+    """
     if explicit:
         p = Path(explicit)
         if not p.is_absolute():
@@ -75,9 +84,12 @@ def resolve_adapter(explicit=None):
         if candidates:
             candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             return candidates[0], "lora adapter"
+    if allow_base:
+        return None, "base model (no adapter)"
     raise InferenceError(
         "no adapter found: train first (AI/training/train_qlora.py) or pass "
-        "--adapter to a checkpoint directory")
+        "--adapter to a checkpoint directory, or pass --base-only to "
+        "generate with the base model (for bootstrapping the corpus)")
 
 
 def base_model_id(config=DEFAULT_CONFIG):
@@ -101,8 +113,11 @@ def dry_run():
           f"({len(SYSTEM_PROMPT)} chars)")
 
     try:
-        path, kind = resolve_adapter()
-        print(f"adapter       : {path} ({kind})")
+        path, kind = resolve_adapter(allow_base=True)
+        print(f"adapter       : {path if path else 'none'} ({kind})")
+        if path is None:
+            print("                the base model can still be used to "
+                  "bootstrap a corpus (--base-only)")
     except InferenceError as exc:
         problems.append(str(exc))
         print(f"adapter       : none ({exc})")
@@ -149,6 +164,11 @@ def main(argv=None):
     ap.add_argument("--out", default=None, help="write the script here")
     ap.add_argument("--adapter", default=None,
                     help="adapter or merged-weights directory (default: newest)")
+    ap.add_argument("--base-only", action="store_true",
+                    help="generate with the base model and no adapter. This "
+                         "is how the corpus is bootstrapped: the base model "
+                         "has to be able to write something before there "
+                         "is anything to fine-tune it on.")
     ap.add_argument("--dry-run", action="store_true",
                     help="verify adapter and library availability without "
                          "loading weights or touching the GPU")
@@ -159,7 +179,8 @@ def main(argv=None):
         if args.dry_run:
             note(f"root: {ROOT}")
             return dry_run()
-        generate(args.theme, args.adapter, args.out, args.max_new_tokens)
+        generate(args.theme, args.adapter, args.out, args.max_new_tokens,
+                 base_only=args.base_only)
         return 0
     except InferenceError as exc:
         print(f"\nINFERENCE REFUSED: {exc}", file=sys.stderr, flush=True)
@@ -170,7 +191,8 @@ def main(argv=None):
 
 
 def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
-             temperature=0.8, top_p=0.9, repetition_penalty=1.05):
+             temperature=0.8, top_p=0.9, repetition_penalty=1.05,
+             base_only=False):
     try:
         import torch
         from peft import PeftModel
@@ -178,10 +200,14 @@ def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
     except ImportError as exc:
         raise InferenceError(f"missing inference dependency: {exc}; install peft") from exc
 
-    path, kind = resolve_adapter(adapter_dir)
+    path, kind = resolve_adapter(adapter_dir, allow_base=base_only)
     model_id = base_model_id()
     note(f"base model: {model_id}")
-    note(f"adapter: {path} ({kind})")
+    note(f"adapter: {path if path else 'none'} ({kind})")
+    if path is None:
+        note("running the BASE model: no adapter. Fine-tuning is not what "
+             "you want for a finished script -- this mode exists to "
+             "bootstrap a corpus to fine-tune on.")
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     if tokenizer.pad_token is None:
@@ -191,10 +217,10 @@ def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
         model_id, torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
         device_map="auto" if torch.cuda.is_available() else None)
     # A LoRA adapter is applied on top; merged weights are used directly.
-    if (path / "adapter_config.json").exists():
+    if path is not None and (path / "adapter_config.json").exists():
         note("applying LoRA adapter to the base model")
         model = PeftModel.from_pretrained(model, str(path))
-    else:
+    elif path is not None:
         note("loading merged weights directly")
     model.eval()
 
@@ -227,7 +253,9 @@ def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
     report = {
         "theme": theme,
         "base_model": model_id,
-        "adapter": str(path),
+        "adapter": str(path) if path else None,
+        "adapter_kind": kind,
+        "base_only": path is None,
         "chars": len(generated),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "linter": problems,
