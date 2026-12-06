@@ -133,6 +133,23 @@ def audit_dataset(rows):
     run: an assistant turn that the linter rejects, or a turn that is
     obviously truncated, means the dataset builder and this script disagree
     and training on it would teach the model to violate its own contract.
+
+    IDENTITY ROWS ARE NOT LINTED AS SCRIPTS
+    ----------------------------------------
+    A sample whose `kind` is "identity" is a question-and-answer exchange
+    ("Who are you?" -> "I am Sammonic, ..."), not a script section. An
+    identity answer is ONE short paragraph, so it fails every script rule:
+    "fewer than 2 paragraphs", "para 1 under 150 chars", "no sound tags".
+
+    Linting it anyway would reject the very rows that teach the model its
+    name. So identity rows are audited for SHAPE only -- a system turn, a
+    user turn, a non-empty assistant turn -- and the script linter is
+    applied to everything else.
+
+    The `kind` field defaults to "script" when it is absent, because a
+    dataset built before this field existed is all script rows and must
+    still audit as such. An UNKNOWN kind is a problem, not a silent
+    pass: a typo in the builder should not quietly skip the linter.
     """
     samples, problems = 0, []
     for i, row in enumerate(rows):
@@ -146,11 +163,24 @@ def audit_dataset(rows):
             continue
         if "system" not in roles:
             problems.append(f"sample {i}: no system turn (format contract missing)")
+        if "user" not in roles:
+            problems.append(f"sample {i}: no user turn")
         text = next(m["content"] for m in msgs
                     if isinstance(m, dict) and m.get("role") == "assistant")
         if not isinstance(text, str) or not text.strip():
             problems.append(f"sample {i}: empty assistant content")
             continue
+
+        kind = row.get("kind", "script") if isinstance(row, dict) else "script"
+        if kind == "identity":
+            # Shape only. See the docstring.
+            samples += 1
+            continue
+        if kind != "script":
+            problems.append(f"sample {i}: unknown kind {kind!r} "
+                            "(expected 'script' or 'identity')")
+            continue
+
         samples += 1
         lint = lint_paragraphs(text)
         hard = [p for p in lint if not p.startswith(("para ", "no sound tags"))]
@@ -463,12 +493,19 @@ def train(config_path, resume=None):
     # without complaint, but it is not a training input either, and a
     # column that is silently fed to the model is worse than one that is
     # explicitly dropped.
-    drop_cols = [c for c in ("messages", "source", "part", "context_chars")
+    #
+    # "kind" is here for the same reason and it is WORSE than the others: it
+    # is a STRING, and a string column cannot become a tensor at all. The
+    # identity rows write "identity" into it (see AI/datapipeline/identity.py)
+    # and the dataset builder writes "script" into every other row.
+    drop_cols = [c for c in ("messages", "source", "part", "kind",
+                             "context_chars", "target_paras")
                  if c in train_ds.column_names]
     if drop_cols:
         train_ds = train_ds.remove_columns(drop_cols)
     if val_path.exists():
-        vdrop = [c for c in ("messages", "source", "part", "context_chars")
+        vdrop = [c for c in ("messages", "source", "part", "kind",
+                             "context_chars", "target_paras")
                  if c in val_ds.column_names]
         if vdrop:
             val_ds = val_ds.remove_columns(vdrop)

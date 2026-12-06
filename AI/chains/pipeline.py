@@ -71,11 +71,38 @@ from AI.chains.memory import (  # noqa: E402
     ReferenceMemory,
     parse_memory_entries,
 )
+from AI.datapipeline.build_dataset import (  # noqa: E402
+    CORPUS_CHARS_PER_PARA,
+    paragraphs_for_chars,
+)
 
 # The session arc, from the system prompt's own description. The briefs
 # are the pipeline's interpretation of it; the system prompt is the
 # model's interpretation. Keeping the arc in one list makes the section
 # plan inspectable.
+#
+# THE ARC IS A SPINE WITH A REPEATABLE MIDDLE
+# --------------------------------------------
+# The first phase and the last phase are BOOKENDS: induction opens the
+# session and close brings the listener back up. They happen exactly
+# once, at the ends. The middle phases repeat as the script gets
+# longer.
+#
+# This matters because the previous planner walked the arc in order
+# and stopped when it ran out of budget:
+#
+#     2 min  ->  ['induction']                    NO CLOSE
+#     4 min  ->  ['induction', 'deepening']       NO CLOSE
+#     10 min ->  ['induction', 'deepening',
+#                 'journey', 'journey']           NO CLOSE
+#     20 min ->  all seven                        close
+#     30 min ->  all seven                        close  (and 6 minutes
+#                                                      of budget unspent)
+#
+# A script with no close leaves the listener in the trance forever.
+# That is not a shorter session, it is a broken one. So the planner
+# now puts induction FIRST and close LAST, always, and spends the
+# extra sections on the repeatable middle.
 ARC = [
     ("induction", "Open the session. Slow the listener down, settle them "
                   "into a comfortable position, and begin the descent."),
@@ -93,6 +120,39 @@ ARC = [
     ("close", "Bring the listener back up slowly. Count them awake, "
               "leave the scene behind, and end the session cleanly."),
 ]
+
+# The bookends and the repeatable middle, taken apart from the spine.
+OPENING = ARC[0]
+MIDDLE = ARC[1:-1]
+CLOSING = ARC[-1]
+
+# How the section COUNT scales with the requested duration.
+#
+# The count is what decides the shape of the script, so it is fixed
+# BEFORE any generation: a duration that changed halfway through
+# would change the shape halfway through, and a script that
+# deepens for eight sections then suddenly has to close is a worse
+# script than one that was planned to close.
+MIN_SECTIONS = 3        # even a one-minute script opens, moves, closes
+MAX_SECTIONS = 14       # a hard ceiling, not a guess
+# How the close is sized relative to a FAIR share of the budget.
+#
+# It is a multiplier of the fair share, not a fraction of the total,
+# and the difference matters. As a fraction of the total, 18% sounds
+# generous until you divide a 10-minute script into four sections:
+# the fair share is 25% each, so an 18% close is UNDER a fair share.
+#
+# As a multiplier, the close gets 1.5 of a fair share at every
+# duration -- the waking close is the part the listener actually
+# remembers, and it is worth more than a mid-journey section.
+CLOSE_BOOST = 1.5
+# A section shorter than this is a paragraph, not a section.
+MIN_SECTION_CHARS = 400
+# A section longer than this is a chapter. The base model plateaus
+# around 1,800 characters per generation whatever it is asked for, so
+# asking for more paragraphs than this does not produce more text --
+# it produces the same text with more instructions in the prompt.
+MAX_SECTION_PARAS = 14
 
 COMPRESS_PROMPT = """Compress this script section into the facts a later \
 section must not contradict.
@@ -154,6 +214,11 @@ class ScriptResult:
     reference: Dict = field(default_factory=dict)
     stopped_early: bool = False
     stop_reason: str = ""
+    # What the pipeline ASKED for, and what it GOT. The ratio is the
+    # model's hit rate on the length hint, and it is the number that
+    # says whether a "10 minute script" was actually ten minutes.
+    requested_chars: int = 0
+    hit_rate: float = 0.0
 
     @property
     def minutes_produced(self) -> float:
@@ -165,6 +230,8 @@ class ScriptResult:
             "minutes_requested": self.minutes_requested,
             "minutes_produced": round(self.minutes_produced, 2),
             "chars": self.chars,
+            "requested_chars": self.requested_chars,
+            "hit_rate": round(self.hit_rate, 3),
             "sections": len(self.sections),
             "stopped_early": self.stopped_early,
             "stop_reason": self.stop_reason,
@@ -219,24 +286,58 @@ class ScriptPipeline:
         duration alone. That is deliberate: the number of sections is a
         function of the duration, and a duration that changes halfway
         through would change the shape of the script.
+
+        The shape is always:
+
+            induction  ->  [middle, middle, ...]  ->  close
+
+        with the middle repeating as the script gets longer. See the
+        ARC comment for why the close is not optional.
         """
-        remaining = req.total_chars
+        total = req.total_chars
+        if total <= 0:
+            return []
+
+        # How many sections the duration calls for. `section_chars` is
+        # the TARGET size of a section, so the count is the budget
+        # divided by the target -- 10 minutes at 1,800 chars a section
+        # is four sections, 30 minutes is eleven.
+        n = int(round(total / max(1, req.section_chars)))
+        n = max(MIN_SECTIONS, min(MAX_SECTIONS, n))
+
+        # The close is reserved out of the total before the body is
+        # divided up, so the body cannot spend the waking close.
+        fair_share = total // n
+        close_budget = max(MIN_SECTION_CHARS, int(fair_share * CLOSE_BOOST))
+        body_total = max(0, total - close_budget)
+
+        n_body = n - 2            # minus the induction and the close
+        n_body = max(1, n_body)
+        body_take = max(MIN_SECTION_CHARS, body_total // n_body)
+        # The budget is carried in BOTH units. Characters are the
+        # contract -- they are what the duration is measured in. But
+        # the INSTRUCTION is in paragraphs, so the paragraph count has
+        # to be exact: a calibration that nudges the character budget
+        # by 30% and lands in the same paragraph bucket does nothing
+        # at all.
+        body_paras = paragraphs_for_chars(body_take)
+        close_paras = paragraphs_for_chars(close_budget)
+
         plans: List[Dict] = []
-        i = 0
-        while remaining > req.tail_reserve_chars:
-            phase, brief = ARC[i % len(ARC)]
-            # The closing phase gets the last slice, whatever is left.
-            if phase == "close":
-                take = remaining
-            else:
-                take = min(req.section_chars, remaining)
-            take = max(200, take)
+        plans.append({"index": 0, "phase": OPENING[0], "brief": OPENING[1],
+                      "budget_chars": body_paras * CORPUS_CHARS_PER_PARA,
+                      "budget_paras": body_paras})
+
+        for i in range(n_body):
+            phase, brief = MIDDLE[i % len(MIDDLE)]
             plans.append({"index": len(plans), "phase": phase, "brief": brief,
-                          "budget_chars": take})
-            remaining -= take
-            i += 1
-            if len(plans) > 64:      # a hard ceiling, not a guess
-                break
+                          "budget_chars": body_paras * CORPUS_CHARS_PER_PARA,
+                          "budget_paras": body_paras})
+
+        plans.append({"index": len(plans), "phase": CLOSING[0],
+                      "brief": CLOSING[1],
+                      "budget_chars": close_paras * CORPUS_CHARS_PER_PARA,
+                      "budget_paras": close_paras})
         return plans
 
     # ---------------------------------------------------------- generation
@@ -259,6 +360,7 @@ class ScriptPipeline:
         """
         sreq = SectionRequest(index=plan["index"], brief=plan["brief"],
                                budget_chars=plan["budget_chars"],
+                               budget_paras=plan.get("budget_paras", 0),
                                query=plan["brief"], theme=req.theme)
 
         best: Optional[SectionResult] = None
@@ -356,8 +458,18 @@ class ScriptPipeline:
         return parsed[:4]
 
     # --------------------------------------------------------------- run
-    def run(self, req: ScriptRequest) -> ScriptResult:
+    def run(self, req: ScriptRequest, on_section=None) -> ScriptResult:
+        """Run the whole script.
+
+        `on_section(index, total, section_result)` is called after each
+        section is finished, for the caller that wants a live
+        heartbeat. It is a callback rather than a return value because
+        a 10-minute script is several minutes of generation and a
+        caller that only learns the result at the end has no way to
+        show progress.
+        """
         plans = self.plan(req)
+        total = len(plans)
         result = ScriptResult(theme=req.theme,
                               minutes_requested=req.minutes)
         note(f"plan: {len(plans)} sections, "
@@ -368,8 +480,73 @@ class ScriptPipeline:
         self.memory.clear()
         self.reference.clear_all()
         accepted_texts: List[str] = []
+        # What is LEFT of the budget, in characters. It is recomputed
+        # from the ACTUAL text produced, not from the plan, because the
+        # budget is a hint to the model and models do not hit hints.
+        #
+        # A section that comes in short leaves more for the next one; a
+        # section that comes in long eats into the close. That is the
+        # behaviour a "10 minute script" means.
+        remaining = req.total_chars
+        # The model's YIELD: how many characters it writes per paragraph
+        # asked for.
+        #
+        # This is the number that says how big a section the model will
+        # actually produce, and it is measured rather than assumed. The
+        # corpus's paragraphs average CORPUS_CHARS_PER_PARA (622), but
+        # a model that has not been tuned to the corpus writes shorter
+        # ones -- measured at 363 characters a paragraph against the
+        # base model, which is why asking for 2 corpus paragraphs got
+        # 875 characters and not 1,244.
+        #
+        # Asking for `fair_chars / chars_per_para` paragraphs is
+        # therefore the request that actually lands the target.
+        #
+        # And it converges to the corpus unit ON ITS OWN: once the model
+        # is fine-tuned and writes 622-character paragraphs, the
+        # measurement becomes 622 and the calibration stops scaling.
+        # Nothing has to be retuned when the model changes.
+        requested_paras = 0
+        produced_total = 0
 
-        for plan in plans:
+        for plan_index, plan in enumerate(plans):
+            # ---- the budget for THIS section -------------------------
+            # A fair share of what is left, over the sections that are
+            # left, sized by the measured yield.
+            sections_left = len(plans) - plan_index
+            fair_chars = int(remaining / max(1, sections_left))
+
+            if requested_paras > 0:
+                chars_per_para = produced_total / requested_paras
+            else:
+                chars_per_para = CORPUS_CHARS_PER_PARA
+            # A yield outside this band is a mis-measurement, not a
+            # model behaviour: below 100 characters a paragraph the
+            # model wrote almost nothing, and above twice the corpus
+            # unit it is writing paragraphs that do not match the
+            # format contract.
+            chars_per_para = min(max(chars_per_para, 100.0),
+                                 CORPUS_CHARS_PER_PARA * 2)
+
+            paras = max(1, int(round(fair_chars / chars_per_para)))
+            paras = min(paras, MAX_SECTION_PARAS)
+
+            if plan["phase"] == "close":
+                # The close never gets LESS than the plan reserved for
+                # it, because the close is the one part of a hypnosis
+                # script that cannot be cut.
+                paras = max(paras, plan["budget_paras"])
+                # ...unless the body already blew the budget. A script
+                # that is two minutes over is as wrong as one with no
+                # close, and at that point the only thing left is to
+                # keep the overshoot as small as possible.
+                if remaining <= 0:
+                    paras = 1
+
+            budget_chars = paras * CORPUS_CHARS_PER_PARA
+            plan = dict(plan, budget_chars=budget_chars,
+                        budget_paras=paras)
+
             # ---- CLEAR: hand the reference over to this section --------
             # The previous section was dumped at the end of the last
             # iteration. Clearing here means the reference is consumed
@@ -391,6 +568,20 @@ class ScriptPipeline:
 
             accepted_texts.append(section.text.strip())
             result.sections.append(section)
+            produced = len(section.text.strip())
+            remaining -= produced
+            requested_paras += plan["budget_paras"]
+            produced_total += produced
+
+            # The heartbeat fires HERE, not at the end of the run. A
+            # section is the unit of work, so a section finishing is
+            # the only honest progress signal there is.
+            if on_section is not None:
+                try:
+                    on_section(plan["index"], total, section)
+                except Exception as e:
+                    # A broken progress callback must not kill the run.
+                    note(f"progress callback failed: {e}")
 
             # ---- DUMP: the decoder's output becomes the next reference -
             # Whatever text actually went into the script is what the
@@ -411,13 +602,18 @@ class ScriptPipeline:
 
         result.text = "\n\n".join(accepted_texts)
         result.chars = len(result.text)
+        result.requested_chars = requested_paras * CORPUS_CHARS_PER_PARA
+        result.hit_rate = (produced_total / result.requested_chars
+                           if result.requested_chars else 0.0)
         result.memory = self.memory.snapshot()
         result.reference = self.reference.snapshot()
 
         if result.stopped_early:
             note(f"stopped early: {result.stop_reason}")
         note(f"done: {len(result.sections)} sections, {result.chars} chars, "
-             f"{result.minutes_produced:.2f} min")
+             f"{result.minutes_produced:.2f} min "
+             f"(asked for {req.minutes:.1f} min, "
+             f"hit rate {result.hit_rate:.2f})")
 
         if self.state_file:
             self._save_state(result)

@@ -60,6 +60,11 @@ from AI.datapipeline.build_dataset import (  # noqa: E402
     opening_prompt,
     tail_of,
 )
+from AI.datapipeline.identity import (  # noqa: E402
+    IDENTITY_NAME,
+    IDENTITY_SYSTEM_PROMPT,
+    identity_samples,
+)
 
 FAILED = []
 PASSED = 0
@@ -197,6 +202,86 @@ def test_parser():
     check(parse_memory_entries("") == [], "empty input parses to nothing")
 
 
+def test_identity():
+    """The model is called Sammonic, and it knows it.
+
+    Two halves, doing two different jobs, and BOTH are needed:
+
+    - the NAME IN CONTEXT: `SYSTEM_PROMPT` opens with "You are
+      Sammonic", so every served request carries the identity.
+    - the NAME IN THE WEIGHTS: the identity samples put the name in
+      the ASSISTANT turn. Only a fine-tune can do that -- a system
+      prompt can only show the model a fact.
+
+    And one thing that must NOT leak: the script itself. A script that
+    says "I am Sammonic" is spoken aloud by the TTS and breaks the
+    session, so the linter has to catch it.
+    """
+    print("\n== the model's identity ==")
+
+    # --- the name in context -----------------------------------------
+    check(SYSTEM_PROMPT.startswith("You are Sammonic"),
+          "the shared system prompt opens with the name",
+          SYSTEM_PROMPT.splitlines()[0])
+    check("Sammonic" in IDENTITY_SYSTEM_PROMPT,
+          "the identity system prompt carries the name")
+
+    # --- the name in the weights -------------------------------------
+    rows = identity_samples()
+    check(len(rows) >= 8,
+          "there are enough identity rows to bind a name",
+          f"{len(rows)} rows")
+    check(all(r.get("kind") == "identity" for r in rows),
+          "every identity row is marked with kind='identity'")
+    check(all("Sammonic" in r["messages"][2]["content"] for r in rows),
+          "every identity ANSWER says the name")
+    check(len({r["messages"][1]["content"] for r in rows}) == len(rows),
+          "every identity QUESTION is distinct")
+    check(len({r["messages"][2]["content"] for r in rows}) == len(rows),
+          "every identity ANSWER is distinct")
+
+    # The identity rows must NOT be lintable as scripts. If they were,
+    # the trainer's audit would reject the rows that teach the name.
+    # This is the assertion that keeps that bug from coming back.
+    from AI.datapipeline.build_dataset import lint_paragraphs
+    script_failures = [lint_paragraphs(r["messages"][2]["content"])
+                       for r in rows]
+    check(all(any(p.startswith("fewer than 2 paragraphs") for p in f)
+              for f in script_failures),
+          "identity answers would FAIL the script linter "
+          "(so the audit must skip them)")
+
+    # The trainer's audit must skip them, and must still lint scripts.
+    from AI.training.train_qlora import audit_dataset
+    n, probs = audit_dataset(rows)
+    check(n == len(rows), "the trainer audits every identity row",
+          f"{n} of {len(rows)}")
+    check(not probs, "the trainer accepts the identity rows", str(probs[:3]))
+
+    # --- the name must NOT leak into the script ----------------------
+    leaks = [
+        "I am Sammonic, and I am here to guide you.",
+        "My name is Sammonic.",
+        "I'm Sammonic, your guide.",
+        "This is Sammonic speaking.",
+        "Sammonic is here with you now.",
+    ]
+    for leak in leaks:
+        problems = lint_paragraphs(leak)
+        check(any("introduces itself as Sammonic" in p for p in problems),
+              f"the linter catches the leak: {leak[:34]!r}",
+              str(problems))
+
+    # ...and the rule must not fire on legitimate uses of the name.
+    for ok in ("Sammonic is a word she has never heard before.",
+               "The wave breaks against the Sammonica rocks.",
+               "You say the name softly, Sammonic, and the water stills."):
+        problems = lint_paragraphs(ok)
+        check(not any("introduces itself" in p for p in problems),
+              f"the linter does not fire on: {ok[:34]!r}",
+              str(problems))
+
+
 def test_grammar():
     print("\n== the GBNF grammar ==")
     check("root" in GBNF_GRAMMAR, "the grammar has a root rule")
@@ -290,6 +375,224 @@ def test_token_estimate():
     check(estimate_tokens("") == 1, "an empty string is still one token")
     check(estimate_tokens("a" * 400) == 100,
           "400 characters estimate to 100 tokens")
+
+
+def test_plan():
+    """The section plan must always open AND close.
+
+    This was a real bug and it was INVISIBLE in the output. The old
+    planner walked the arc in order and stopped when it ran out of
+    budget:
+
+        2 min  ->  ['induction']                no close
+        4 min  ->  ['induction', 'deepening']   no close
+        10 min ->  four phases, no close
+        20 min ->  all seven
+        30 min ->  all seven -- and 6 minutes of budget unspent
+
+    A script with no close leaves the listener in the trance forever.
+    That is not a shorter session, it is a broken one, and nothing in
+    the generated text says so: the text just stops.
+
+    So for EVERY duration, the plan must:
+      - start with the induction
+      - end with the close
+      - get more sections as the duration grows
+    """
+    print("\n== the section plan ==")
+
+    from AI.chains.pipeline import (
+        MAX_SECTIONS,
+        MIN_SECTIONS,
+        ScriptPipeline,
+        ScriptRequest,
+    )
+
+    pipe = ScriptPipeline(generator=GeneratorChain(llm=_FakeLLM()),
+                          discriminator=None)
+
+    durations = [0.5, 1, 2, 4, 7, 10, 15, 20, 30, 45, 60, 120]
+    plans_by_minutes = {}
+
+    for minutes in durations:
+        req = ScriptRequest(theme="a lighthouse", minutes=minutes,
+                            section_chars=1800)
+        plans = pipe.plan(req)
+        plans_by_minutes[minutes] = plans
+        phases = [p["phase"] for p in plans]
+
+        check(len(plans) >= MIN_SECTIONS,
+              f"{minutes} min has at least {MIN_SECTIONS} sections")
+        check(len(plans) <= MAX_SECTIONS,
+              f"{minutes} min has at most {MAX_SECTIONS} sections")
+        check(phases[0] == "induction",
+              f"{minutes} min OPENS with the induction")
+        check(phases[-1] == "close",
+              f"{minutes} min CLOSES with the close")
+        check(phases.count("close") == 1,
+              f"{minutes} min has exactly one close")
+
+        # Every section must have a brief and a positive budget.
+        check(all(p["brief"].strip() for p in plans),
+              f"{minutes} min gives every section a brief")
+        check(all(p["budget_chars"] > 0 for p in plans),
+              f"{minutes} min gives every section a positive budget")
+
+        # The indices must be contiguous -- a gap would mean a section
+        # silently never ran.
+        check([p["index"] for p in plans] == list(range(len(plans))),
+              f"{minutes} min has contiguous section indices")
+
+    # The count must GROW with the duration. The old planner returned 7
+    # for both 20 and 30 minutes, which meant half of a 30-minute
+    # script's budget was never spent.
+    counts = {m: len(plans_by_minutes[m]) for m in (2, 10, 20, 30, 45)}
+    check(counts[10] > counts[2],
+          "a 10 minute script has more sections than a 2 minute one")
+    check(counts[20] > counts[10],
+          "a 20 minute script has more sections than a 10 minute one")
+    check(counts[30] > counts[20],
+          "a 30 minute script has more sections than a 20 minute one")
+    check(counts[45] >= counts[30],
+          "a 45 minute script is not shorter than a 30 minute one")
+
+    # The close must get a real share, not the scraps.
+    req = ScriptRequest(theme="a lighthouse", minutes=10, section_chars=1800)
+    plans = pipe.plan(req)
+    close_budget = plans[-1]["budget_chars"]
+    body_budget = plans[0]["budget_chars"]
+    fair_share = req.total_chars // len(plans)
+    check(close_budget >= fair_share,
+          "the close gets at least a FAIR share of the budget",
+          f"close={close_budget} fair={fair_share}")
+    check(close_budget >= body_budget * 0.5,
+          "the close gets a meaningful share of the section budget",
+          f"close={close_budget} body={body_budget}")
+
+    # And the close must be bigger than the body sections at EVERY
+    # duration -- the earlier version computed the close as a fixed
+    # fraction of the TOTAL, which is UNDER a fair share once the
+    # script has few sections.
+    for minutes in (1, 2, 4, 10, 20, 30, 45):
+        r = ScriptRequest(theme="t", minutes=minutes, section_chars=1800)
+        ps = pipe.plan(r)
+        c = ps[-1]["budget_chars"]
+        f = r.total_chars // len(ps)
+        check(c >= f,
+              f"{minutes} min: the close is not under a fair share",
+              f"close={c} fair={f}")
+
+
+def test_adaptive_budget():
+    """The length instruction must be honoured, and the budget must adapt.
+
+    The character budget is a hint to the model, and models do not hit
+    hints. If the plan's static budgets were used verbatim, a model
+    that wrote 40% of what was asked for would produce a script half
+    the requested length -- which is the difference between a 10 minute
+    session and a 4 minute one.
+
+    So the budget is recomputed from the ACTUAL characters produced,
+    in the same unit the instruction is in (paragraphs), and it is
+    calibrated by the measured hit rate.
+    """
+    print("\n== the adaptive budget ==")
+
+    from AI.chains.pipeline import ScriptPipeline, ScriptRequest
+
+    # The fake returns the same SHAPE as ChatOpenAI's response -- an
+    # object with `.content` -- because GeneratorChain flattens
+    # `.content` and a fake returning a bare string would be testing a
+    # different code path.
+    class _Response:
+        def __init__(self, content):
+            self.content = content
+
+    class _ProportionalLLM:
+        """Writes exactly as many paragraphs as the prompt asks for.
+
+        It READS THE INSTRUCTION BACK OUT of the prompt, which is
+        itself the assertion: if the length instruction is not in the
+        prompt, this fake cannot work and the test fails.
+        """
+
+        def __init__(self, chars_per_para=300):
+            self.chars_per_para = chars_per_para
+            self.asked = []
+
+        def invoke(self, messages, **kwargs):
+            import re
+            user = " ".join(m.get("content", "") for m in messages)
+            m = re.search(r"Write about (\d+) paragraphs", user)
+            n = int(m.group(1)) if m else 1
+            self.asked.append(n)
+            para = "The listener breathes slowly. " * 8   # ~270 chars
+            return _Response("\n\n".join([para] * n))
+
+    class _FixedLLM:
+        """Ignores the instruction entirely and always writes this much."""
+
+        def __init__(self, text):
+            self._text = text
+
+        def invoke(self, messages, **kwargs):
+            return _Response(self._text)
+
+    # ---- 1. a model that honours the instruction -----------------
+    req = ScriptRequest(theme="t", minutes=10, section_chars=1800)
+    llm = _ProportionalLLM()
+    pipe = ScriptPipeline(generator=GeneratorChain(llm=llm),
+                          discriminator=None, compress=False)
+    result = pipe.run(req)
+
+    check(len(llm.asked) > 0, "the fake saw the length instruction")
+    check(len(set(llm.asked)) >= 1 and all(n >= 1 for n in llm.asked),
+          "every request asked for at least one paragraph")
+
+    # The calibration has to land the TOTAL near the request. The fake
+    # writes ~270 chars a paragraph while the corpus unit is 622, so
+    # the calibration must ask for MORE paragraphs than the naive
+    # division -- and the total must still come out right.
+    target = req.total_chars
+    produced = result.chars
+    check(abs(produced - target) / target < 0.20,
+          "the calibration lands the total near the requested duration",
+          f"produced={produced} target={target} "
+          f"ratio={produced / target:.2f}")
+    check(result.hit_rate > 0, "the run reported a hit rate")
+
+    # ---- 2. a model that ignores the instruction -----------------
+    # The budget must grow (that is the calibration doing its job) but
+    # it must stay BOUNDED. A runaway budget produces a prompt with
+    # "write about 400 paragraphs" in it and a script that is over
+    # budget by an order of magnitude.
+    from AI.chains.pipeline import MAX_SECTION_PARAS
+    from AI.datapipeline.build_dataset import CORPUS_CHARS_PER_PARA
+
+    budgets = []
+    orig = ScriptPipeline._generate_one
+
+    def spy(self, req_, plan_, reference_):
+        budgets.append(plan_["budget_chars"])
+        return orig(self, req_, plan_, reference_)
+
+    short = "Short section. " * 20      # ~300 chars, whatever is asked
+    pipe2 = ScriptPipeline(generator=GeneratorChain(llm=_FixedLLM(short)),
+                           discriminator=None, compress=False)
+    ScriptPipeline._generate_one = spy
+    try:
+        pipe2.run(ScriptRequest(theme="t", minutes=10, section_chars=1800))
+    finally:
+        ScriptPipeline._generate_one = orig
+
+    check(len(budgets) > 1, "the spy saw more than one section")
+    check(max(budgets) <= MAX_SECTION_PARAS * CORPUS_CHARS_PER_PARA,
+          "the budget does not run away",
+          f"max={max(budgets)} bound="
+          f"{MAX_SECTION_PARAS * CORPUS_CHARS_PER_PARA}")
+    check(budgets[-1] >= budgets[0],
+          "the LAST section's budget is not smaller than the first's "
+          "(a short section leaves room for a longer one)")
 
 
 def test_pipeline_wiring():
@@ -591,8 +894,11 @@ def main():
     test_parser()
     test_grammar()
     test_memory_grammar()
+    test_identity()
     test_shared_prompt()
     test_token_estimate()
+    test_plan()
+    test_adaptive_budget()
     test_pipeline_wiring()
     test_reference_memory()
     test_pinned_memory()

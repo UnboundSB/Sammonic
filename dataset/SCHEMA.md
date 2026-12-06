@@ -31,6 +31,20 @@ Diversity checklist across the corpus:
 - lengths: mix of 3-min (thin) and 25-min (full arc) sessions
 - tag density: some tag-heavy, some tag-free
 
+## Training format
+`{"messages": [...], "source": "...", "part": N, "kind": "script"|"identity",
+  "context_chars": N, "target_paras": N}`
+
+`kind` says what the row is:
+- `script` — a section of a real script. Linted against the format contract.
+- `identity` — a question/answer pair that teaches the model its name
+  ("Sammonic"). Not linted: an identity answer is one short paragraph and
+  would fail every script rule. See `AI/datapipeline/identity.py`.
+
+The provenance columns (`source`, `part`, `kind`, `context_chars`,
+`target_paras`) exist for debugging and are dropped before the collator sees
+them.
+
 ## Build
 python build_dataset.py
 Outputs:

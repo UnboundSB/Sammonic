@@ -86,8 +86,10 @@ from AI.datapipeline.build_dataset import (  # noqa: E402
     ALLOWED_TAGS,
     SYSTEM_PROMPT,
     continuation_prompt,
+    length_hint,
     lint_paragraphs,
     opening_prompt,
+    paragraphs_for_chars,
 )
 
 # --- duration ---------------------------------------------------------
@@ -149,6 +151,11 @@ class SectionRequest:
     # it lives on the request because the request is what the pipeline
     # already has.
     theme: str = ""
+    # The section's size in PARAGRAPHS. This is the unit the length
+    # instruction is actually in, so it is carried explicitly rather
+    # than re-derived from budget_chars -- re-deriving loses a
+    # calibration nudge to rounding.
+    budget_paras: int = 0
 
 
 @dataclass
@@ -223,10 +230,26 @@ class GeneratorChain:
         if memory_block:
             system = f"{system}\n\n{memory_block}"
 
+        # THE LENGTH INSTRUCTION IS IN PARAGRAPHS, NOT CHARACTERS.
+        #
+        # The old wording was "Keep it under N characters", and it was
+        # the worst of the lot: measured against the base model it
+        # produced 0.59-0.60 of the requested length, because a ceiling
+        # is an invitation to stop early. See build_dataset.length_hint
+        # for the full measurement.
+        #
+        # The unit is the CORPUS's unit (622 characters a paragraph,
+        # measured), because that is what the model will be fine-tuned
+        # on. An instruction in a different unit than the training data
+        # teaches a mapping that does not hold at serve time.
+        n_paras = getattr(self, "_budget_paras", 0) or paragraphs_for_chars(
+            self._current_budget_hint())
+
         extra = (
             "Write the next section of the script.\n\n"
             f"Section brief:\n{brief.strip()}\n\n"
-            f"Keep it under {self._current_budget_hint()} characters.")
+            + length_hint(n_paras)
+        )
 
         if index == 0:
             user = opening_prompt(theme, extra=extra)
@@ -240,6 +263,27 @@ class GeneratorChain:
 
     def _current_budget_hint(self) -> int:
         return getattr(self, "_budget_hint", 1800)
+
+    def _max_tokens_for_budget(self) -> int:
+        """The token ceiling for the current section.
+
+        The section's size is a HINT to the model ("write about N
+        paragraphs"), and the token limit is the hard stop that makes
+        the hint real -- a section that is cut off mid-sentence is a
+        broken script, not a short one.
+
+        So the ceiling has to be derived from the budget rather than
+        fixed. Llama 3.2's tokenizer averages a little under four
+        characters per token for English prose; 3.5 is the safe side,
+        because an over-estimate costs a few tokens of generation time
+        and an under-estimate truncates the section.
+        """
+        ceiling = self.max_tokens
+        hint = self._current_budget_hint()
+        if hint:
+            needed = int(hint / 3.5) + 100
+            ceiling = max(ceiling, needed)
+        return ceiling
 
     # ------------------------------------------------------------ calling
     def invoke(self, messages: List[Dict[str, str]],
@@ -270,7 +314,7 @@ class GeneratorChain:
         kwargs = {
             "temperature": self.temperature,
             "top_p": self.top_p,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self._max_tokens_for_budget(),
         }
         extra = dict(self.request_extra)
         g = self.grammar if grammar is None else grammar
@@ -311,6 +355,8 @@ class GeneratorChain:
         intended content than a corrected one does.
         """
         self._budget_hint = req.budget_chars
+        self._budget_paras = req.budget_paras or paragraphs_for_chars(
+            req.budget_chars)
 
         selected = self.memory.read(req.query or req.brief, top_k=4)
         memory_block = selected.as_prompt()

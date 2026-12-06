@@ -8,7 +8,112 @@ AI/chains/
     generator.py      G, over llama-server's OpenAI-compatible chat endpoint
     discriminator.py  D, over llama-server's /v1/rerank endpoint
     pipeline.py       the loop: memory read -> generate -> lint -> score -> revise
+    serve.py          starts, health-checks and stops the two llama-servers
+    run_script.py     THE ENTRY POINT: theme + minutes -> a finished script
+    probe_length.py   a measurement tool: which length instruction G obeys
 ```
+
+## Running it end to end
+
+```powershell
+# a script, from nothing but a theme and a duration
+python AI/chains/run_script.py --theme "a lighthouse at dusk" --minutes 10
+
+# a script AND the audio, with the ambience bed mixed in
+python AI/chains/run_script.py --theme "a lighthouse at dusk" --minutes 10 --render
+
+# what would happen, without doing it
+python AI/chains/run_script.py --theme "..." --minutes 10 --dry-run
+
+# just the script, no audio
+python AI/chains/run_script.py --theme "..." --minutes 10 --out my_script.txt
+```
+
+`run_script.py` owns the whole path:
+
+```
+theme + minutes
+     |
+     v
+  llama-server for G (and for D, if a trained checkpoint exists)
+     |
+     v
+  the chain: plan -> memory read -> generate -> lint -> score -> revise
+     -> reference dump + memory write, section by section
+     |
+     v
+  script.txt                                    <- the durable artefact
+     |
+     v
+  the servers are STOPPED, the card is handed over
+     |
+     v
+  Chatterbox TTS -> trim -> normalize -> stitch -> tempo 0.5
+     |
+     v
+  the FX bed is mixed under the finished master
+     |
+     v
+  output.wav + output.mp3
+```
+
+**Each stage frees what it does not need.** G holds 2.8 GB of the card
+and Chatterbox needs most of the rest, so the servers go down *before*
+the render starts. The script is written and checked long before any
+audio exists, which is the point: the script is the thing you edit.
+
+The FX layer runs **after** the tempo pass, and that order is not a
+preference. `atempo` changes the voice's length, so the ambience has to
+be as long as the *final* audio or the bed ends early and the last
+minute of a 30-minute session plays in silence. And tempo is applied to
+the voice only — a slowed sea sounds like a slowed recording, not like a
+sea. See `AI/fx.py`.
+
+### The servers are started and stopped by the pipeline
+
+`serve.py` owns the two `llama-server` processes. It:
+
+- finds `llama-server.exe` (`SAMMONIC_LLAMA_SERVER`, `SAMMONIC_LLAMACPP`,
+  the local temp checkout, or `PATH`);
+- finds the CUDA runtime beside it, because llama.cpp's Windows CUDA
+  build loads `ggml-cuda.dll` from the exe's own directory;
+- **adopts** a server that is already listening instead of starting a
+  second one, and leaves it running on the way out;
+- waits for `/health` to report **ready**, not merely for the port to
+  open (see the 503 trap below);
+- sizes both servers to fit the 6 GB card together.
+
+```powershell
+python AI/chains/serve.py --check      # what is serving, and where the files are
+python AI/chains/serve.py --dry-run    # the exact command lines
+python AI/chains/serve.py --d-on-cpu   # D on the CPU, G owns the whole card
+```
+
+The VRAM budget, measured:
+
+| | weights | KV cache | total |
+|---|---|---|---|
+| G, Q4_K_M, ctx 4096 | 2.77 GB | 0.47 GB | ~3.24 GB |
+| D, ModernBERT, ctx 2048 | 0.80 GB | — | ~0.80 GB |
+| CUDA context + activations | | | ~0.5 GB |
+
+That is ~4.5 GB on a card with ~5.9 GB usable. Tight, and it is why the
+defaults are 4096 and 2048 rather than the 8192 that would be
+comfortable on a bigger card. D never sees a whole script — it scores
+one section at a time, ~1,700 tokens as a pair.
+
+### The sidecar route
+
+`POST /script` on the sidecar runs the same pipeline, so the GUI can
+reach it:
+
+```json
+{"theme": "a lighthouse at dusk", "minutes": 10, "render": false}
+```
+
+It takes the GPU lock (it starts llama-server), and with `render: true`
+it also runs Chatterbox. The two are sequential inside the one job, so
+one lock covers it.
 
 ## The two memory tiers
 
@@ -195,6 +300,125 @@ surface, so the pipeline does not care which it has.
 
 ## The things that are easy to get wrong
 
+### A listening port is not a READY server
+
+llama.cpp opens the socket and starts answering `/health` while the
+model is still being loaded, and it answers a **503** with the body
+`"loading model"` until the load finishes:
+
+```
+GET /health  ->  503 {"status":"loading model"}   (still loading)
+GET /health  ->  200 {"status":"ok"}              (ready)
+```
+
+The first version of `serve.py` treated *any* HTTP error as "healthy",
+so it returned success the instant the port opened, and the first
+generation request failed with `503 - Loading model`.
+
+**A 503 is not ready. A 200 with `"ok"` is ready.** A timeout is a
+failure, not a slow success.
+
+### The length instruction is in PARAGRAPHS, not characters
+
+A character count is not an instruction a language model can follow. It
+cannot count to 2,000, and "2000 characters" means nothing to it in
+terms of what it is about to write.
+
+Measured against the base model, same prompt, three budgets
+(`AI/logs/probe_length*.json`, written by `probe_length.py`):
+
+| budget | instruction | produced | ratio |
+|---|---|---|---|
+| 1200 | `Keep it under 1200 characters.` | 720 | **0.60** |
+| 2400 | `Keep it under 2400 characters.` | 1424 | **0.59** |
+| 1200 | `Write 1200 characters.` | 1143 | 0.95 |
+| 1200 | `Write exactly 1200 characters.` | 911 | 0.76 |
+| 1200 | `Write about 4 paragraphs.` | 1157 | **0.96** |
+| 2400 | `Write about 8 paragraphs.` | 1827 | 0.76 |
+
+The old wording — "Keep it under N characters" — was the **worst** of
+the lot. A ceiling is an invitation to stop early, and the model took
+the invitation. That is why the live hit rate was 0.59 and a "5 minute
+script" came out at 3.3 minutes.
+
+A paragraph count is also the **right unit for the fine-tune**. The
+model is trained on the corpus's paragraphs, so the instruction has to
+be in the unit the corpus is measured in. The corpus's real average is
+**622 characters a paragraph** (32,375 chars over 52 paragraphs in the
+seed script) — note that the system prompt says "200 to 500
+characters", which the corpus does not match.
+
+`build_dataset.length_hint()` is shared: the dataset builder puts the
+hint in every training sample, and the chain sends the same hint. The
+dataset's hint is the sample's **actual** paragraph count, so the
+instruction and the target agree exactly.
+
+### The budget is calibrated by the model's YIELD, not a hit rate
+
+The character budget is a hint, and models do not hit hints. The
+pipeline measures how many characters the model writes **per paragraph
+asked for** and requests `fair_share / chars_per_para` paragraphs.
+
+That formula converges to the corpus unit **on its own**: once the
+model is fine-tuned and writes 622-character paragraphs, the
+measurement becomes 622 and the calibration stops scaling. Nothing has
+to be retuned when the model changes.
+
+It also means the budget has to be carried in **both** units. A
+calibration that nudges the character budget by 30% and lands in the
+same paragraph bucket does nothing at all.
+
+Measured, base model, 5-minute request:
+
+| | produced | of the 3,426-char budget |
+|---|---|---|
+| "under N characters", no calibration | 2,253 | 66% |
+| paragraph hint, hit-rate calibration | 3,024 | 88% |
+| paragraph hint, yield calibration | **3,370** | **98%** |
+
+### The plan must ALWAYS close
+
+The old planner walked the arc in order and stopped when it ran out of
+budget:
+
+```
+ 2 min  ->  ['induction']                no close
+ 4 min  ->  ['induction', 'deepening']   no close
+10 min  ->  four phases                 no close
+20 min  ->  all seven                   close
+30 min  ->  all seven                   close   (and 6 minutes unspent)
+```
+
+A script with no close leaves the listener in the trance forever. That
+is not a shorter session, it is a broken one, and **nothing in the
+generated text says so** — the text just stops.
+
+So the planner puts the induction FIRST and the close LAST, always, and
+spends the extra sections on the repeatable middle. The section count
+scales with the duration, so 30 minutes gets more sections than 20.
+
+`selftest_chains.py` asserts the open-and-close property at twelve
+durations from 0.5 minutes to 120.
+
+### The close gets a BOOST over a fair share, not a fraction of the total
+
+It is tempting to write "the close gets 18% of the budget". That is
+**under** a fair share as soon as the script has few sections: a
+10-minute script is four sections, so a fair share is 25% each.
+
+The close gets `1.5 × fair_share` at every duration. The waking close
+is the part the listener actually remembers.
+
+### Lint messages have to be ACTIONABLE
+
+The lint text is fed back to the model verbatim when a section is
+rejected. "para 6 under 150 chars (3)" is useless if the actual
+problem is a markdown divider — the model cannot turn "3 chars" into
+"not a divider", and it "fixes" it by deleting text.
+
+So markdown rules (`---`, `###`) have their **own** rule with their own
+message, and every length complaint says what to do about it.
+
 ### The generator and the pipeline must share ONE memory layer
 
 `GeneratorChain` creates a `MemoryLayer` in its constructor. The
@@ -277,6 +501,35 @@ memory gains. And because the last thing in a prompt is the
 highest-attention position, the shared instruction has to come
 *before* the brief, not be replaced by it.
 
+### The name is in the prompt AND in the weights
+
+G is called **Sammonic**, and the name has to be in two places
+because they do different jobs:
+
+| | where | what it does |
+|---|---|---|
+| in context | `SYSTEM_PROMPT` opens with `You are Sammonic` | the model is *told* who it is at serve time |
+| in the weights | `AI/datapipeline/identity.py` — the name is in the **assistant** turn | the model *knows* who it is |
+
+A system prompt can only show a model a fact. Only a fine-tune can
+put one in the weights, and only an assistant turn is trained on —
+the trainer masks everything outside that span. So the identity rows
+are the part that actually teaches the name; the prompt is what
+makes it consistent at serve time.
+
+The identity rows get their own system prompt on purpose. The script
+prompt carries the format contract, and an identity answer violates
+every clause of it — an assistant turn that contradicts its own system
+prompt teaches the model to ignore the contract.
+
+**The leak to watch for:** teaching a name creates a failure mode
+that did not exist before — the model says *"I am Sammonic"* inside a
+script. That text is spoken aloud by the TTS, mid-trance, and it
+breaks the session. `IDENTITY_LEAK_RE` in `build_dataset.py` catches
+it, and reports it as its own actionable problem. The pattern is
+narrow on purpose: the name next to a first-person frame is a leak,
+the bare word is not.
+
 ### D's score is a raw logit
 
 `relevance_score` from `/v1/rerank` **is** the logit. `sigmoid(logit)`
@@ -333,14 +586,16 @@ python AI/chains/selftest_chains.py --live --minutes 4
 
 The offline checks cover the duration arithmetic, the memory layer's
 write/buffer/read behaviour, the memory parser, both grammars, the
-dataset↔chain prompt contract, the **pipeline↔generator memory
-wiring**, the reference memory's dump/clear lifecycle, and the pinned
-items. **84 offline checks, under a second.**
+dataset↔chain prompt contract, the **plan's open-and-close property**
+at twelve durations, the **adaptive budget's convergence**, the
+**pipeline↔generator memory wiring**, the reference memory's
+dump/clear lifecycle, and the pinned items. **200 offline checks, under
+a second.**
 
 The live run adds: a real script comes out with no illegal tag, a clean
 sentence-boundary ending, a filled and bounded memory buffer that was
 actually *read*, one dump and one clear per section, and a budget that
-was respected. **101 checks total.**
+was respected.
 
 To check the served **D** against the PyTorch model:
 

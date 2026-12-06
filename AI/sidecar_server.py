@@ -7,6 +7,7 @@ Endpoints (see architecture.md §5.2):
     POST /lint            { "text": "..." }
     POST /dataset/build   { "raw_dir": "dataset/raw" }
     POST /train           { "config": "AI/training/config.yaml" }
+    POST /script          { "theme": ..., "minutes": ..., "render": bool }
     POST /generate        { "script": ..., "reference": ... }
     POST /job/<id>/cancel
     GET  /status/<id>
@@ -52,6 +53,9 @@ DATAPIPE_DIR = AI_DIR / "datapipeline"
 TRAIN_SCRIPT = AI_DIR / "training" / "train_qlora.py"
 EXPORT_SCRIPT = AI_DIR / "export" / "export_gguf.py"
 GEN_SCRIPT = ROOT / "generate.py"
+# The chain pipeline: G + D + memory -> a finished script, optionally
+# rendered to audio with the FX bed mixed in.
+SCRIPT_SCRIPT = AI_DIR / "chains" / "run_script.py"
 
 HOST = os.environ.get("SAMMONIC_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SAMMONIC_PORT", "8765"))
@@ -75,7 +79,12 @@ SESSIONS = Sessions()
 # ------------------------------------------------------------------ jobs
 
 # Kinds that need the GPU. Only one may run at a time.
-GPU_KINDS = {"train", "generate"}
+#
+# "script" is in here because the chain pipeline starts llama-server,
+# which takes the card. The TTS render inside the same job also takes
+# it, but they run SEQUENTIALLY -- the servers are stopped before
+# Chatterbox starts -- so one lock covers the whole job.
+GPU_KINDS = {"train", "generate", "script"}
 
 class GPU:
     """Serializes GPU work across the process.
@@ -370,6 +379,91 @@ def route_train(payload):
         argv += ["--resume", str(resume)]
     job = _start_job("train", argv, ROOT, {"config": str(cfg_path)}, needs_gpu=True)
     return {"job": job.id, "config": str(cfg_path)}
+
+
+def route_script(payload):
+    """Produce a SCRIPT, not an audio file.
+
+    This is the route that was missing. /generate renders TTS from a
+    script that already exists, so the product had a hole in it: the
+    thing that MAKES the script had no entry point, and the GUI could
+    only ever replay what was already there.
+
+    The pipeline behind it is AI/chains/run_script.py:
+        theme + minutes -> G -> lint -> D -> memory -> script.txt
+                                              -> (optional) TTS -> FX
+
+    It takes the GPU lock because it starts llama-server, and because
+    the optional render stage runs Chatterbox. The two are sequential
+    inside the job -- the servers are stopped before the renderer
+    starts -- so one lock is enough.
+    """
+    payload = payload or {}
+    theme = payload.get("theme") or "a lighthouse at dusk, with a slow sea"
+    minutes = payload.get("minutes")
+    if minutes is None:
+        minutes = 10.0
+    try:
+        minutes = float(minutes)
+    except (TypeError, ValueError) as exc:
+        raise HttpError(400, f"'minutes' must be a number, got {minutes!r}") from exc
+    if minutes <= 0:
+        raise HttpError(400, f"'minutes' must be positive, got {minutes}")
+    if minutes > 240:
+        # 4 hours at 622 characters a paragraph is 14 sections of 14
+        # paragraphs, which is the planner's ceiling times its own
+        # ceiling. Beyond that the request is a bug, not a session.
+        raise HttpError(400, f"'minutes' must be 240 or less, got {minutes}")
+
+    if not SCRIPT_SCRIPT.exists():
+        raise RuntimeError(f"script pipeline not found: {SCRIPT_SCRIPT}")
+
+    out = payload.get("out") or "script.txt"
+    out_path = Path(out)
+    if not out_path.is_absolute():
+        out_path = (ROOT / out_path).resolve()
+
+    argv = [
+        sys.executable, str(SCRIPT_SCRIPT),
+        "--theme", str(theme),
+        "--minutes", str(minutes),
+        "--out", str(out_path),
+    ]
+
+    render = bool(payload.get("render"))
+    if render:
+        reference = payload.get("reference") or "reference_audio.wav"
+        ref_path = Path(reference)
+        if not ref_path.is_absolute():
+            ref_path = (ROOT / ref_path).resolve()
+        # Fail before spawning: a missing voice is a caller error, and
+        # the render is the LAST stage of a long job. Finding out at
+        # the end that there is no reference audio wastes the whole
+        # script generation.
+        if not ref_path.exists():
+            raise HttpError(400, f"reference audio not found: {ref_path}")
+        argv += ["--render", "--reference", str(ref_path)]
+        if payload.get("out_wav"):
+            wav = Path(payload["out_wav"])
+            if not wav.is_absolute():
+                wav = (ROOT / wav).resolve()
+            argv += ["--out-wav", str(wav)]
+        if payload.get("out_mp3"):
+            mp3 = Path(payload["out_mp3"])
+            if not mp3.is_absolute():
+                mp3 = (ROOT / mp3).resolve()
+            argv += ["--out-mp3", str(mp3)]
+        bed = payload.get("bed") or "sea"
+        if bed not in ("sea", "rain", "drone", "none"):
+            raise HttpError(400, f"'bed' must be sea, rain, drone or none, got {bed!r}")
+        argv += ["--bed", str(bed)]
+
+    job = _start_job("script", argv, ROOT,
+                     {"theme": str(theme), "minutes": minutes,
+                      "out": str(out_path), "render": render},
+                     needs_gpu=True)
+    return {"job": job.id, "theme": str(theme), "minutes": minutes,
+            "out": str(out_path), "render": render}
 
 
 def route_generate(payload):
@@ -694,6 +788,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(202, job)
                 if path == "/train":
                     job = route_train(body)
+                    return self._send(202, job)
+                if path == "/script":
+                    job = route_script(body)
                     return self._send(202, job)
                 if path == "/generate":
                     job = route_generate(body)

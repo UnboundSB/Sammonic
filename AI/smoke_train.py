@@ -24,6 +24,18 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SAMMONIC_ROOT") or str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(ROOT))
+
+# The REAL system prompt, imported rather than retyped.
+#
+# This file used to hardcode "You are a hypnosis script writer for
+# Chatterbox TTS." -- a truncated copy of the real contract. That is
+# exactly the drift the repo warns about elsewhere: a second copy of
+# the prompt that silently stops matching the one the model is trained
+# and served with. The smoke test is the last line of defence for the
+# trainer, so it must exercise the REAL prompt.
+from AI.datapipeline.build_dataset import SYSTEM_PROMPT  # noqa: E402
+
 SCRIPT = ROOT / "AI" / "training" / "train_qlora.py"
 TINY_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
 
@@ -31,7 +43,7 @@ TINY_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
 ROWS = [
     {
         "messages": [
-            {"role": "system", "content": "You are a hypnosis script writer for Chatterbox TTS."},
+            {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": "Write a full hypnosis script with a forest induction."},
             {"role": "assistant", "content": (
                 "The forest is quiet around you, and every step deeper takes you "
@@ -42,7 +54,8 @@ ROWS = [
                 "slopes gently downward. [chuckle] You notice how easily the "
                 "sounds fade, and how little effort any of this requires of you "
                 "now.")},
-        ]
+        ],
+        "kind": "script",
     },
 ] * 6
 

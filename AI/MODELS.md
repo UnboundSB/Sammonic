@@ -14,13 +14,17 @@
 #
 #   user gives a duration in minutes
 #        -> duration converted to a character budget (see CHAR_RATE below)
-#        -> G writes one section at a time, told the remaining budget
+#        -> the PLAN: induction first, close last, the middle repeats
+#        -> G writes one section at a time, told how many PARAGRAPHS to write
 #        -> linter checks the format contract (build_dataset.py:lint_paragraphs)
 #        -> D scores (prior paragraph + candidate section) as one pair
 #        -> low score -> regenerate that section, up to N attempts
-#        -> sections assembled into a temp file
+#        -> the section's budget is recalibrated from the model's measured yield
+#        -> sections assembled into the script file
+#        -> the llama-servers are STOPPED and the card is handed over
 #        -> ChatterboxTurboTTS renders it (generate.py)
-#        -> audio FX layer mixes ambience/tones under the voice
+#        -> the tempo pass runs (atempo 0.5)
+#        -> the audio FX layer mixes ambience/tones under the finished master
 #
 #   G = generator      (causal LM, writes prose)
 #   D = discriminator  (bidirectional encoder, emits ONE scalar)
@@ -30,7 +34,193 @@
 # discriminator that must read a whole section and emit a single number is an
 # encoder-class problem, and forcing it through a causal LM costs VRAM and
 # buys nothing.
-
+#
+# ONE COMMAND PRODUCES THE WHOLE THING:
+#
+#   python AI/chains/run_script.py --theme "a lighthouse at dusk" --minutes 10
+#   python AI/chains/run_script.py --theme "..." --minutes 10 --render
+#
+# See AI/chains/README.md for the wiring, the VRAM budget and the traps.
+#
+# =============================================================================
+# THE LENGTH INSTRUCTION -- MEASURED, NOT GUESSED
+# =============================================================================
+#
+# The pipeline tells G how long a section should be. HOW it says it decides
+# whether the script is the requested length or 60% of it.
+#
+# A character count is not an instruction a language model can follow. It
+# cannot count to 2,000, and "2000 characters" means nothing to it in terms
+# of what it is about to write.
+#
+# MEASURED against the base model, same prompt, three budgets
+# (AI/logs/probe_length*.json, written by AI/chains/probe_length.py):
+#
+#   budget  instruction                        produced  ratio
+#   ------  ------------------------------    --------  -----
+#    600    "Keep it under 600 characters."       530    0.88
+#   1200    "Keep it under 1200 characters."      720    0.60
+#   2400    "Keep it under 2400 characters."     1424    0.59
+#   1200    "Write 1200 characters."             1143    0.95
+#   1200    "Write exactly 1200 characters."      911    0.76
+#   1200    "Write about 4 paragraphs."          1157    0.96
+#   2400    "Write about 8 paragraphs."          1827    0.76
+#
+# The wording that was in use -- "Keep it under N characters" -- was the
+# WORST of the lot. A ceiling is an invitation to stop early, and the model
+# took the invitation.
+#
+# A PARAGRAPH COUNT is the instruction, for two reasons:
+#
+#   1. the model honours it. Asking for 4 paragraphs got 4; asking for 8
+#      got 8. The residual error is the model's per-paragraph length, which
+#      the pipeline's calibration absorbs.
+#
+#   2. it is the unit the fine-tune needs. The model is trained on the
+#      corpus's paragraphs, so the instruction has to be in the unit the
+#      corpus is measured in. The corpus's real average is 622 characters a
+#      paragraph (32,375 chars over 52 paragraphs in the seed script) --
+#      note that SYSTEM_PROMPT says "200 to 500 characters", which the
+#      corpus does not match.
+#
+# build_dataset.length_hint() is SHARED: the dataset builder puts the hint
+# in every training sample (using the sample's ACTUAL paragraph count, so
+# the instruction and the target agree) and the chain sends the same hint.
+#
+# =============================================================================
+# THE BUDGET IS CALIBRATED BY THE MODEL'S YIELD
+# =============================================================================
+#
+# The character budget is a hint, and models do not hit hints. The pipeline
+# measures how many characters the model writes PER PARAGRAPH ASKED FOR and
+# requests `fair_share / chars_per_para` paragraphs.
+#
+# That formula converges to the corpus unit ON ITS OWN: once the model is
+# fine-tuned and writes 622-character paragraphs, the measurement becomes
+# 622 and the calibration stops scaling. Nothing has to be retuned when the
+# model changes.
+#
+# MEASURED, base model, a 5-minute request (3,426 characters):
+#
+#   "under N characters", no calibration     2,253 chars   66%
+#   paragraph hint, hit-rate calibration     3,024 chars   88%
+#   paragraph hint, yield calibration        3,370 chars   98%
+#
+# The budget is therefore carried in BOTH units. A calibration that nudges
+# the character budget by 30% and lands in the same paragraph bucket does
+# nothing at all.
+#
+# =============================================================================
+# THE PLAN MUST ALWAYS CLOSE
+# =============================================================================
+#
+# The old planner walked the arc in order and stopped when it ran out of
+# budget:
+#
+#    2 min  ->  ['induction']                no close
+#    4 min  ->  ['induction', 'deepening']   no close
+#   10 min  ->  four phases                 no close
+#   20 min  ->  all seven                   close
+#   30 min  ->  all seven                   close  (6 minutes unspent)
+#
+# A script with no close leaves the listener in the trance forever. That is
+# not a shorter session, it is a broken one, and nothing in the generated
+# text says so -- the text just stops.
+#
+# The planner now puts the induction FIRST and the close LAST, always, and
+# spends the extra sections on the repeatable middle. The section count
+# scales with the duration, so 30 minutes gets more sections than 20.
+#
+# The close gets 1.5x a FAIR SHARE of the budget, not a fixed fraction of
+# the total. As a fraction of the total, 18% sounds generous until you
+# divide a 10-minute script into four sections: a fair share is 25% each,
+# so an 18% close is UNDER a fair share.
+#
+# =============================================================================
+# THE MODEL'S NAME IS SAMMONIC -- AND IT IS TRAINED, NOT PROMPTED
+# =============================================================================
+#
+# G is called Sammonic. Getting the model to KNOW that needs two things, and
+# they do different jobs:
+#
+#   1. THE NAME IN CONTEXT. `SYSTEM_PROMPT` opens with "You are Sammonic, a
+#      hypnosis script writer for Chatterbox TTS." That is one constant, and
+#      it is the SAME one the dataset builder writes into every training
+#      sample, the chain sends at serve time, `AI/model/inference.py` sends,
+#      and `AI/chains/probe_length.py` sends. There is no second copy, so
+#      there is nothing to drift.
+#
+#   2. THE NAME IN THE WEIGHTS. `AI/datapipeline/identity.py` holds 12
+#      question/answer pairs whose ASSISTANT turn says the name:
+#
+#          user: "Who are you?"
+#          assistant: "I am Sammonic, a local script writer for long-form
+#                      hypnosis sessions."
+#
+#      A system prompt can only SHOW a model a fact. Only a fine-tune can put
+#      one in the weights, and only an assistant turn is trained on (the
+#      trainer masks everything outside the assistant span -- see
+#      `tokenize_and_mask` in AI/training/train_qlora.py). So the identity
+#      rows are the part that actually teaches the name.
+#
+# WHY THE IDENTITY ROWS ARE A SEPARATE KIND
+# -----------------------------------------
+# An identity answer is ONE short paragraph, so it fails every script rule:
+# "fewer than 2 paragraphs", "para 1 under 150 chars", "no sound tags". If
+# the trainer's audit linted them as scripts it would reject the very rows
+# that teach the name. So each row carries `kind`:
+#
+#   "script"    linted against the format contract
+#   "identity"  audited for SHAPE only (system turn, user turn, non-empty
+#               assistant turn), not linted
+#
+# and `audit_dataset` in AI/training/train_qlora.py branches on it. An
+# UNKNOWN kind is a hard problem, not a silent pass -- a typo in the builder
+# must not quietly skip the linter.
+#
+# The `kind` column is also dropped before the collator sees it, alongside the
+# other provenance columns. It is a STRING, and a string column cannot become
+# a tensor at all; it would fail deep inside tokenizer.pad with a complaint
+# about "excessive nesting" rather than anything pointing at the cause.
+#
+# WHY THE IDENTITY ROWS GET THEIR OWN SYSTEM PROMPT
+# --------------------------------------------------
+# `identity.IDENTITY_SYSTEM_PROMPT` is NOT `build_dataset.SYSTEM_PROMPT`, and
+# that is deliberate. The script system prompt carries the format contract
+# ("paragraphs of 200 to 500 characters", "the nine sound tags", "no stage
+# directions"), and an identity answer violates every clause of it. Training
+# an assistant turn that contradicts its own system prompt teaches the model
+# to ignore the contract -- the one thing the script fine-tune must not do.
+#
+# The NAME appears in both prompts. That is what binds them: the model hears
+# "You are Sammonic" and then has to produce "I am Sammonic" from the same
+# word. The rules do not cross over.
+#
+# THE LEAK RULE
+# -------------
+# Teaching the model a name creates a failure mode that did not exist before:
+# the model says "I am Sammonic" INSIDE a script. That text is spoken aloud
+# by the TTS, in the middle of a trance, and it breaks the session.
+#
+# `IDENTITY_LEAK_RE` in build_dataset.py catches it, and the linter reports
+# it as its own actionable problem -- it falls through every other rule and
+# lands in "para 7 under 150 chars", which the model cannot act on.
+#
+# The pattern is deliberately NARROW. It matches the name next to a
+# first-person or possessive frame ("I am Sammonic", "my name is Sammonic",
+# "Sammonic is here") and NOT the bare word. A script that happens to contain
+# "Sammonic" as a noun is not broken; a script that introduces ITSELF as
+# Sammonic is. The word boundary matters too: "Sammonica" is a different
+# word and must not trip the rule.
+#
+# EVERY IDENTITY ANSWER SAYS THE NAME
+# -----------------------------------
+# Not a stylistic choice. These rows are the only place the name appears in
+# an assistant turn, so every row that omits it is a row teaching the model
+# to answer a question about itself without naming itself. An answer like
+# "I write scripts" is correct on its own and it is exactly the wrong
+# lesson: it binds the ROLE to the question and leaves the NAME unbound.
+#
 # =============================================================================
 # G -- GENERATOR
 # =============================================================================

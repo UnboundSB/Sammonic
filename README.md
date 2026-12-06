@@ -22,10 +22,14 @@ Enforces the TTS-safe format contract on every script:
 - only the nine paralinguistic tags: `[laugh] [chuckle] [sigh] [gasp] [cough] [clear throat] [sniff] [groan] [shush]`
 - ellipses for pauses (never brackets), no SSML, no emojis, no stage directions
 - violators quarantined to `dataset/rejected/` with reasons
+- no self-introduction: a script must never say "I am Sammonic"
 
 `SYSTEM_PROMPT` in this file is the single source of the format contract — the
 dataset builder, the sidecar's `/lint`, and the inference harness all import it
-rather than keeping copies that could drift.
+rather than keeping copies that could drift. It opens with `You are Sammonic`,
+which puts the model's name in context at train and serve time; the name is
+also *trained* into the weights by the identity rows in
+`AI/datapipeline/identity.py`. See `AI/MODELS.md` for the full reasoning.
 
 ### 3. Dataset builder (`AI/datapipeline/build_dataset.py`)
 `dataset/raw/*.txt` → SFT JSONL (`train.jsonl`, `val.jsonl`) with long scripts
