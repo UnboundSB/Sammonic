@@ -1,0 +1,58 @@
+# =============================================================================
+# Sammonic -- the local overlay (a cluster with no GPU)
+# =============================================================================
+#
+# Apply with:
+#
+#   kubectl apply -k k8s/overlays/local
+#
+# See patch-deployment.yaml for what this overlay changes and why.
+#
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  # The API pod: the models init container, the CPU setting, the
+  # emptyDir instead of the PVC.
+  - path: patch-deployment.yaml
+    target:
+      kind: Deployment
+      name: sammonic
+
+  # The services become NodePorts so a laptop browser can reach them.
+  #
+  # No `target` on these two: patch-services.yaml holds BOTH services as
+  # separate documents, and kustomize rejects a multi-document patch
+  # file that also carries a target -- "Multiple Strategic-Merge
+  # Patches in one `patches` entry is not allowed to set
+  # `patches.target` field". Without a target, each document selects
+  # itself by its own kind and name.
+  - path: patch-services.yaml
+
+  # kind has no ingress controller, so the ingress would sit there
+  # applied and never route anything. Deleting it is clearer than
+  # leaving a resource that looks live and is not.
+  - target:
+      kind: Ingress
+      name: sammonic
+    patch: |-
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: sammonic
+      $patch: delete
+
+images:
+  # The image names are set here so that an overlay (or a `kustomize edit
+  # set image`) can retag them without touching the manifests. The
+  # default is the local tag, which is what `docker compose build`
+  # produces.
+  - name: sammonic
+    newName: sammonic
+    newTag: cpu
+  - name: sammonic-web
+    newName: sammonic-web
+    newTag: local

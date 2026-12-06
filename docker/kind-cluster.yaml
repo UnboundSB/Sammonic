@@ -1,0 +1,61 @@
+# =============================================================================
+# Sammonic -- the local kind cluster
+# =============================================================================
+#
+# WHAT THIS IS
+# ------------
+# A real single-node Kubernetes cluster, running in Docker, for developing
+# and demonstrating the Sammonic deployment.
+#
+# It is NOT a toy. It is the same API server, the same scheduler, the same
+# volume machinery and the same device-plugin semantics that a real
+# cluster has. The manifests applied here are the manifests that go to
+# production (via the kustomize overlays in k8s/overlays/).
+#
+# WHAT IT DOES NOT HAVE: A GPU
+# -----------------------------
+# kind's node container has no NVIDIA device plugin and no GPU. So the
+# GPU overlay (`k8s/overlays/gpu`) CANNOT be scheduled here -- the pod
+# would sit Pending forever, waiting for `nvidia.com/gpu: 1` that will
+# never appear.
+#
+# That is not a workaround; it is the correct behaviour, and it is worth
+# being explicit about: a cluster that cannot provide a GPU must NOT
+# pretend to. So the local overlay (`k8s/overlays/local`) runs the
+# pipeline in CPU mode, and the GPU overlay is what you apply on a node
+# that really has the card.
+#
+# The CPU path is genuinely useful, not a stub: llama-server runs on CPU,
+# the pipeline produces real scripts, and the whole API works. It is just
+# ~50x slower. See docker/README.md.
+#
+# THE PORT MAPPINGS
+# -----------------
+# The API is exposed on the host at 8765 and the web UI at 8080, via
+# NodePort services. This means the deployment is reachable with a plain
+# browser and a plain curl -- no kubectl port-forward needed, which is
+# one fewer thing to forget.
+#
+# =============================================================================
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: sammonic
+nodes:
+  - role: control-plane
+    # The API server and the web frontend, on the host.
+    extraPortMappings:
+      - containerPort: 30880   # the sidecar's NodePort
+        hostPort: 8765
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30881   # the web frontend's NodePort
+        hostPort: 8080
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+    # The node needs enough CPU and memory for the sidecar (which holds
+    # the models) plus the web pods. kind's default (2 CPU) is tight
+    # when a 3B model is being served on CPU.
+    extraMounts: []
+  # A worker is not needed: the control-plane node is also a worker in
+  # kind, and adding one would just split the same 6 GB card (or the
+  # same laptop) across two nodes for no benefit.

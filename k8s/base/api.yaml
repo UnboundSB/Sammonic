@@ -1,0 +1,184 @@
+# =============================================================================
+# Sammonic -- the API + pipeline pod
+# =============================================================================
+#
+# ONE POD, ONE GPU.
+# ===============
+#
+# This is the whole design, and it is forced by the hardware.
+#
+# The card is 6 GB. The things that want it:
+#
+#     G server (Q4_K_M)      2.77 GB + 0.47 GB KV at ctx 4096
+#     D server (bf16)        0.80 GB
+#     Chatterbox TTS         ~2.5 GB
+#     G training (QLoRA)     2.78 GB
+#     D training (bf16)      4.04 GB
+#
+# G + D + TTS at once is 6.5 GB and does not fit. G + D fits (4.04 GB),
+# which is why the pipeline runs the two servers together and stops them
+# before the renderer starts -- see AI/chains/run_script.py.
+#
+# So the pod runs the SIDECAR, and the sidecar spawns the servers and the
+# renderer as child processes, sequentially, exactly as it does on the
+# laptop. The container is the unit of deployment; the GPU work is the
+# unit of scheduling.
+#
+# WHY NOT ONE POD PER MODEL
+# --------------------------
+# It looks cleaner and it does not work. Three pods on one 6 GB card means
+# three containers each holding a CUDA context (~500 MB each) plus their
+# models, and Kubernetes does not know that G and TTS cannot be resident
+# at the same time. The failure is an OOM in whichever container lost the
+# race, and the OOM message names the container, not the cause.
+#
+# The pod boundary is where the SEQUENCING lives. Keeping it here means
+# the sequencing the code already implements is the sequencing that runs.
+#
+# WHAT THIS FILE IS, AND WHAT IS NOT
+# ---------------------------------
+# This is the BASE: the shape both deployments share. It deliberately
+# does NOT request a GPU and does NOT set a node selector -- those live
+# in the overlays, because whether there is a card is a property of the
+# cluster, not of the application.
+#
+#   k8s/overlays/local/   a cluster with no card (kind, CI, CPU node)
+#   k8s/overlays/gpu/     a cluster with an NVIDIA GPU
+#
+# Apply an overlay, never this file on its own.
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sammonic
+  labels:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: api
+spec:
+  # ONE replica. Two replicas would each request `nvidia.com/gpu: 1` on
+  # the GPU overlay and the second would sit Pending forever, because
+  # there is one card.
+  replicas: 1
+  strategy:
+    # Recreate, not RollingUpdate: a rolling update would start the new
+    # pod while the old one still holds the GPU, and the new pod would
+    # never become Ready.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sammonic
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sammonic
+        app.kubernetes.io/component: api
+    spec:
+      containers:
+        - name: sidecar
+          image: sammonic:local
+          imagePullPolicy: IfNotPresent
+          args: ["sidecar"]
+          ports:
+            - name: http
+              containerPort: 8765
+          env:
+            - name: SAMMONIC_MODEL_DIR
+              value: /models
+            - name: SAMMONIC_ROOT
+              value: /app
+            - name: HF_HOME
+              value: /models/hf-cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: SAMMONIC_HOST
+              value: "0.0.0.0"
+            - name: SAMMONIC_PORT
+              value: "8765"
+          resources:
+            limits:
+              # The CPU and memory limits are DELIBERATELY generous and
+              # NOT tied to the GPU. The GPU is the scarce resource; the
+              # CPU is not, and a tight CPU limit makes llama.cpp's
+              # prompt evaluation the bottleneck instead of the GPU.
+              cpu: "4"
+              memory: 8Gi
+            requests:
+              cpu: "1"
+              memory: 4Gi
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: dataset
+              mountPath: /app/dataset
+            - name: logs
+              mountPath: /app/AI/logs
+          # The liveness probe uses /health, which does NOT touch the GPU.
+          # A probe that loaded a model would itself cause an OOM on a
+          # busy card -- the probe would be the thing that broke the pod.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      # The sidecar's job subprocesses can run for HOURS (a training
+      # run is hours; a script render is minutes). The default
+      # terminationGracePeriodSeconds of 30 would SIGKILL them
+      # mid-write and leave a half-written adapter on the volume.
+      #
+      # It is a POD-level field, not a container-level one. Putting it
+      # under the container is a schema error, and kubeconform catches
+      # it -- which is exactly why the manifests are validated rather
+      # than eyeballed.
+      terminationGracePeriodSeconds: 600
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: sammonic-models
+        - name: dataset
+          persistentVolumeClaim:
+            claimName: sammonic-dataset
+        - name: logs
+          emptyDir: {}
+---
+# =============================================================================
+# The service
+# =============================================================================
+# ClusterIP, not LoadBalancer. The sidecar is an API that the frontend
+# and the CLI talk to; exposing it on a public address is a decision
+# about networking that the cluster operator should make deliberately,
+# not a default.
+#
+# The frontend reaches it through the nginx proxy (see docker/nginx.conf),
+# which is why the browser never needs this address.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: sammonic
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8765
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,83 @@
+# =============================================================================
+# Sammonic -- the models volume
+# =============================================================================
+#
+# THE MODELS ARE 8+ GB AND THEY DO NOT FIT IN AN IMAGE
+# ====================================================
+#
+# The generator GGUF is 2.2 GB, the discriminator 101 MB, and the
+# Chatterbox weights are 4 GB. Baking them in would make every image
+# push 8 GB and every model change a rebuild. They are mounted.
+#
+# HOW IT IS POPULATED
+# --------------------
+# A PVC starts EMPTY, and the entrypoint refuses to start with an empty
+# models volume -- with a message naming the files it wanted. That is
+# deliberate: a pod that crash-loops saying "the models are missing" is
+# diagnosable, and a pod that starts and then serves 500s is not.
+#
+# There are two ways to fill it:
+#
+# 1. THE INIT-CONTAINER ROUTE (the `local` overlay)
+#    An init container carries the models in its own image
+#    (sammonic-models:local) and copies them into the volume on
+#    startup. No human step, works on a laptop cluster, and the models
+#    are re-materialised every time the pod is recreated.
+#
+# 2. THE PVC ROUTE (the `gpu` overlay, and any real cluster)
+#    A network volume, populated out of band by a copy job, an object
+#    store sync, or an `kubectl cp`. The models survive a pod restart
+#    without re-pulling anything, and a retrained model is copied in
+#    without restarting the deployment.
+#
+# READWRITEONCE IS ENOUGH
+# -----------------------
+# The pod that runs the API is the only writer, and the GPU is exclusive
+# to it anyway. ReadWriteMany is only needed if a second pod mounts the
+# same models, which happens only in the populate-Job case.
+#
+# =============================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sammonic-models
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # 12 GiB: the G GGUF (2.2), the D GGUF (0.1), the Chatterbox
+      # weights (4.0), the HF cache headroom, and room for the FX
+      # layer's scratch WAVs on a long render.
+      storage: 12Gi
+  # storageClassName is deliberately UNSET. On a single-node cluster the
+  # default is usually a hostPath provisioner, which is what a laptop
+  # wants. On a real cluster the operator sets it to their own class
+  # (NFS, CephFS, EBS, whatever they run), and hard-coding one here
+  # would make the manifest fail to apply on their cluster.
+---
+# =============================================================================
+# The dataset volume
+# =============================================================================
+# The dataset is the user's own story content. It is mounted at
+# /app/dataset so that a trained adapter, a rebuilt dataset and a
+# generated script all survive the pod. It is NOT in the image -- see
+# .dockerignore.
+#
+# The dataset grows with every corpus bootstrap run and every
+# rejection-sampling pass, so it gets more room than the models.
+# =============================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sammonic-dataset
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi

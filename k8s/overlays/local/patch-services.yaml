@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sammonic
+spec:
+  type: NodePort
+  ports:
+    # The nodePort is fixed because the kind cluster maps it to a host
+    # port (see docker/kind-cluster.yaml). A random nodePort would be
+    # unreachable from the host, and the symptom would be "the cluster
+    # is up but the browser shows nothing".
+    - name: http
+      port: 8765
+      nodePort: 30880
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sammonic-web
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: 80
+      nodePort: 30881

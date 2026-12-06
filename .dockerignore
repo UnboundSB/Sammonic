@@ -1,0 +1,88 @@
+# =============================================================================
+# What does NOT go into the image
+# =============================================================================
+#
+# The models are the reason this file exists. They are 8+ GB and they are
+# mounted from a volume at runtime. If they get baked into the image, every
+# model change is a rebuild, every push is 8 GB, and the image on the node
+# is stale the moment a new adapter is trained.
+#
+# =============================================================================
+
+# --- models and checkpoints ---
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+adapters/
+output_model/
+models/
+sammonic-models/
+
+# --- the dataset ---
+# The corpus is story content. It is NEVER in the image -- not because it
+# is large, but because it is the user's material and it is git-ignored
+# for a reason.
+dataset/raw/
+dataset/generated/
+dataset/discriminator/
+dataset/rejected/
+dataset/train.jsonl
+dataset/val.jsonl
+script.txt
+hypnosis_script.txt
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.aac
+
+# --- the llama.cpp checkout ---
+# The binaries are BUILT in the Dockerfile's builder stage. Copying a
+# local Windows build in would be both impossible (wrong OS) and wrong
+# (wrong revision).
+llamacpp/
+*.exe
+*.dll
+
+# --- build output ---
+app/cpp/build/
+target/
+dist/
+node_modules/
+.vite/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.o
+*.obj
+*.a
+*.lib
+
+# --- git and CI ---
+.git/
+.gitignore
+.github/
+.gitattributes
+
+# --- docs and tooling that the runtime does not need ---
+# The docs stay in the repo but not in the image. The image's job is to
+# RUN, not to explain itself.
+*.md
+!AI/*.md
+docs/
+.vscode/
+.idea/
+tests/
+*.log
+
+# --- the container definitions themselves ---
+Dockerfile
+.dockerignore
+docker-compose*.yml
+k8s/
+deploy/

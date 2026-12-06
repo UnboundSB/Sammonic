@@ -1,0 +1,43 @@
+# =============================================================================
+# Sammonic -- the GPU overlay (a cluster with an NVIDIA GPU)
+# =============================================================================
+#
+# Apply with:
+#
+#   kubectl apply -k k8s/overlays/gpu
+#
+# This is the production shape. It requires:
+#   - a cluster with the NVIDIA device plugin installed
+#   - the GPU image, built with the CUDA flavour:
+#       docker build -f Dockerfile \
+#           --build-arg LLAMA_CUDA=ON \
+#           --build-arg BUILDER_BASE=nvidia/cuda:12.4.1-devel-ubuntu22.04 \
+#           --build-arg RUNTIME_BASE=nvidia/cuda:12.4.1-runtime-ubuntu22.04 \
+#           -t sammonic:gpu .
+#   - the models on the sammonic-models PVC
+#
+# See patch-deployment.yaml for the reasoning.
+#
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  - path: patch-deployment.yaml
+    target:
+      kind: Deployment
+      name: sammonic
+
+images:
+  # The image names are set here so that an overlay (or a `kustomize edit
+  # set image`) can retag them without touching the manifests. The
+  # default is the local tag, which is what `docker compose build`
+  # produces.
+  - name: sammonic
+    newName: sammonic
+    newTag: gpu
+  - name: sammonic-web
+    newName: sammonic-web
+    newTag: local

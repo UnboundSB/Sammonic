@@ -1,0 +1,101 @@
+# =============================================================================
+# Sammonic -- the API + pipeline pod, on a cluster with NO GPU
+# =============================================================================
+#
+# WHAT THIS OVERLAY IS FOR
+# ------------------------
+# A cluster that cannot provide a card: the kind cluster on a laptop, a
+# CI runner, a CPU-only node in a mixed cluster.
+#
+# It is not a degraded deployment. The pipeline runs in full: the sidecar
+# serves the API, llama-server serves G on the CPU, the script comes out,
+# the linter grades it, the memory layers work. It is just ~50x slower,
+# because a 3B model at 4 bits is doing matrix multiplies on the CPU.
+#
+# WHAT IT CHANGES FROM THE BASE
+# -----------------------------
+#   1. the models come from an init container instead of a PVC
+#   2. no GPU resource request (there is no GPU to request)
+#   3. SAMMONIC_GPU_LAYERS=0, so llama-server is told the truth about
+#      where it is running instead of being asked to offload 99 layers
+#      to a device that is not there
+#   4. the services are NodePorts, so a laptop browser can reach them
+#   5. the ingress is deleted, because kind has no ingress controller
+#
+# THE MODELS COME FROM AN INIT CONTAINER
+# --------------------------------------
+# A PVC has to be populated by something. On a real cluster that is an
+# out-of-band copy job; on a laptop it is usually a person with a USB
+# drive. The init container removes the human from the loop: it carries
+# the weights in its own image and copies them into a shared volume on
+# startup.
+#
+# The models image is built from the staged directory:
+#
+#   python AI/export/stage_models.py --stage D:/sammonic-models/cluster
+#   docker build -f docker/Dockerfile.models -t sammonic-models:local \
+#       D:/sammonic-models/cluster
+#   kind load docker-image sammonic-models:local --name sammonic
+#
+# THE COST OF THIS ROUTE, STATED PLAINLY
+# --------------------------------------
+# The models exist twice: once in the image, once in the volume. On a
+# laptop that is 6.4 GB of extra disk. On a real cluster you would not
+# do this -- you would use the `gpu` overlay, where the models live on a
+# PVC and are copied in once.
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sammonic
+spec:
+  template:
+    spec:
+      # The init container. It runs to completion before the app
+      # container starts, and its whole job is to put the models where
+      # the app expects them.
+      initContainers:
+        - name: models
+          image: sammonic-models:local
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              echo "[init] copying the models into the shared volume"
+              # -a preserves the ownership and the mode. The app
+              # container runs as UID 10001, and a root-owned file with
+              # mode 0600 would be unreadable -- and the symptom would
+              # be "permission denied" on a file that is plainly there.
+              cp -a /models/. /shared/
+              echo "[init] what arrived:"
+              ls -la /shared/gguf/ || true
+              du -sh /shared/gguf /shared/hf-cache 2>/dev/null || true
+              echo "[init] done"
+          volumeMounts:
+            - name: models
+              mountPath: /shared
+      containers:
+        - name: sidecar
+          env:
+            # THE MOST IMPORTANT LINE IN THIS OVERLAY.
+            #
+            # Without it, llama-server is told to offload 99 layers to
+            # the GPU. On a CPU-only build that is harmless but makes
+            # the startup log claim it is using a GPU it does not have,
+            # and the log is exactly what a person reads to diagnose a
+            # slow pod.
+            - name: SAMMONIC_GPU_LAYERS
+              value: "0"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+      volumes:
+        # The base mounts a PVC here. An emptyDir is used instead,
+        # because the init container fills it. `volumes` merges by
+        # name, so this REPLACES the base's PVC entry rather than
+        # adding a second volume with the same name.
+        - name: models
+          emptyDir:
+            sizeLimit: 12Gi

@@ -1,0 +1,52 @@
+# =============================================================================
+# Sammonic -- the hostPath overlay (a single-node cluster)
+# =============================================================================
+#
+# Apply with:
+#
+#   kubectl apply -k k8s/overlays/hostpath
+#
+# WHAT IT IS FOR
+# --------------
+# A single-node cluster -- a laptop, a workstation, one big server --
+# where the models are already on the machine's disk and copying them
+# into a network volume would be pointless.
+#
+# The models land at the paths in pv.yaml. On Windows that is the
+# Docker Desktop translation of a Windows path; on Linux it is the path
+# itself.
+#
+# THIS OVERLAY DOES NOT REQUEST A GPU
+# -----------------------------------
+# It only changes where the models come from. For a GPU node, layer it
+# on top of the gpu overlay -- or apply the gpu overlay's patch
+# alongside this one.
+#
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - pv.yaml
+
+patches:
+  # Bind the base's PVCs to the hostPath volumes instead of letting the
+  # default provisioner create them.
+  #
+  # No `target` on these two: patch-pvc.yaml holds BOTH claims as
+  # separate documents, and kustomize rejects a multi-document patch
+  # file that also carries a target.
+  - path: patch-pvc.yaml
+
+images:
+  # The image names are set here so that an overlay (or a `kustomize edit
+  # set image`) can retag them without touching the manifests. The
+  # default is the local tag, which is what `docker compose build`
+  # produces.
+  - name: sammonic
+    newName: sammonic
+    newTag: cpu
+  - name: sammonic-web
+    newName: sammonic-web
+    newTag: local

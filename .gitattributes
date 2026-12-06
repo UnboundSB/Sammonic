@@ -1,0 +1,45 @@
+# =============================================================================
+# Line endings
+# =============================================================================
+#
+# A SHELL SCRIPT WITH CRLF DOES NOT RUN ON LINUX.
+#
+# The error is `#!/usr/bin/env bash\r: not found` -- the shebang line has
+# a carriage return on the end of it, so the kernel looks for an
+# interpreter called "bash\r" and there is not one. It is a classic, and
+# it is invisible on Windows because Windows does not care.
+#
+# The Dockerfile's ENTRYPOINT is exactly such a script, so this is not
+# hypothetical: without this file, `docker compose up` on a Windows host
+# produces a container that exits immediately with a confusing error.
+#
+# The rule is: shell scripts and the Dockerfile get LF, always.
+#
+# =============================================================================
+
+* text=auto
+
+*.sh text eol=lf
+Dockerfile text eol=lf
+docker/Dockerfile.web text eol=lf
+.dockerignore text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.conf text eol=lf
+
+# Python and C++ keep the platform default. Python is fine either way
+# (the interpreter handles both), and the C++ sources are compiled from
+# whatever the checkout produced.
+*.py text
+*.cpp text
+*.h text
+*.ts text
+*.js text
+
+# Binary-ish files must never be touched by an end-of-line conversion.
+*.gguf binary
+*.safetensors binary
+*.wav binary
+*.mp3 binary
+*.png binary
+*.ico binary

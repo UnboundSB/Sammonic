@@ -88,8 +88,41 @@ LOG_DIR = ROOT / "AI" / "logs"
 # --- where the things live --------------------------------------------
 # The models are on D: because C: is nearly full. Override with
 # SAMMONIC_MODEL_DIR / SAMMONIC_G_GGUF / SAMMONIC_D_GGUF.
-MODEL_DIR = Path(os.environ.get("SAMMONIC_MODEL_DIR") or r"D:\sammonic-models")
+#
+# THE DEFAULT IS PLATFORM-DEPENDENT, and that is not a detail.
+#
+# The container sets SAMMONIC_MODEL_DIR=/models, so the container never
+# reaches the default. But a bare `python AI/chains/run_script.py` on
+# Linux -- a dev box, a CI runner -- would otherwise look for
+# "D:\sammonic-models", which on Linux is a RELATIVE path (there is no
+# drive letter), and it would resolve to a directory named "D:\sammonic-models"
+# in the current working directory. That directory would not exist, and
+# the failure would be "G's GGUF not found" -- which says nothing about
+# the real cause.
+#
+# So: Windows keeps the D: path, and everything else gets /models, which
+# is where the container mounts the volume and where a Linux dev would
+# put it.
+DEFAULT_MODEL_DIR = (r"D:\sammonic-models" if os.name == "nt"
+                     else "/models")
+MODEL_DIR = Path(os.environ.get("SAMMONIC_MODEL_DIR") or DEFAULT_MODEL_DIR)
 GGUF_DIR = MODEL_DIR / "gguf"
+
+# How many layers llama-server offloads to the GPU.
+#
+# 99 means "all of them", which is what the RTX 3050 wants. 0 means
+# "none", which is what a CPU-only container needs.
+#
+# The knob exists because a Kubernetes node without a GPU is a perfectly
+# ordinary deployment target -- a kind cluster, a CPU node in a mixed
+# cluster, a CI runner. Passing 99 to a CPU build is not an error in
+# llama.cpp (it silently offloads nothing), but it does make the server's
+# startup log claim it is using the GPU when it is not, which is a lie
+# in a log that people read to diagnose exactly this kind of thing.
+#
+# So the container sets SAMMONIC_GPU_LAYERS=0 when there is no card, and
+# the default stays 99 for the laptop.
+DEFAULT_GPU_LAYERS = int(os.environ.get("SAMMONIC_GPU_LAYERS") or 99)
 
 DEFAULT_G_GGUF = Path(os.environ.get("SAMMONIC_G_GGUF") or
                       str(GGUF_DIR / "ours_g_q4km.gguf"))
@@ -107,17 +140,30 @@ def note(message):
 
 # ------------------------------------------------------------ locating
 def find_llama_server() -> Optional[Path]:
-    """Find `llama-server.exe`.
+    """Find `llama-server`.
 
     Searched in order:
         1. SAMMONIC_LLAMA_SERVER      -- an explicit path
         2. SAMMONIC_LLAMACPP          -- the llama.cpp checkout root
-        3. the well-known local temp checkout
+        3. the well-known local temp checkout (Windows)
         4. PATH
 
     The llama.cpp binaries are NOT in the repo: they are a 1.4 GB
     download (server + the CUDA runtime beside it), and the CUDA
     runtime has to sit next to the exe or the server refuses to start.
+
+    THE EXE SUFFIX IS PLATFORM-DEPENDENT
+    ------------------------------------
+    The binary is `llama-server.exe` on Windows and `llama-server` on
+    Linux. The container builds the Linux one and puts it at
+    /opt/llamacpp/llama-server.
+
+    Both spellings are tried on both platforms, because the cost of
+    trying one extra name is nil and the cost of MISSING the binary is a
+    container that cannot start its pipeline. A hard-coded ".exe" would
+    make the Linux container fail at startup with "llama-server.exe not
+    found" -- a message that is actively misleading, because there is no
+    .exe anywhere in the image.
     """
     explicit = os.environ.get("SAMMONIC_LLAMA_SERVER")
     if explicit:
@@ -129,37 +175,70 @@ def find_llama_server() -> Optional[Path]:
     env_root = os.environ.get("SAMMONIC_LLAMACPP")
     if env_root:
         roots.append(Path(env_root))
-    roots.append(Path(os.environ.get("LOCALAPPDATA", "")) /
-                 "Temp" / "opencode" / "llamacpp")
+    # The Windows-only local checkout. On Linux LOCALAPPDATA is unset, so
+    # this resolves to a relative path -- harmless, because the existence
+    # check below rejects it.
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(Path(local) / "Temp" / "opencode" / "llamacpp")
     roots.append(ROOT / "llamacpp")
+    # The container's install location.
+    roots.append(Path("/opt/llamacpp"))
 
+    names = ("llama-server", "llama-server.exe")
     for root in roots:
-        for rel in ("llama/llama-server.exe", "llama-server.exe",
-                    "build/bin/llama-server.exe"):
+        for rel in ("llama/llama-server", "llama/llama-server.exe",
+                    "llama-server", "llama-server.exe",
+                    "build/bin/llama-server", "build/bin/llama-server.exe",
+                    "build/bin/Release/llama-server",
+                    "build/bin/Release/llama-server.exe"):
             p = root / rel
             if p.exists():
                 return p
 
-    found = shutil.which("llama-server.exe") or shutil.which("llama-server")
+    found = shutil.which("llama-server")
+    if found:
+        return Path(found)
+    found = shutil.which("llama-server.exe")
     if found:
         return Path(found)
     return None
 
 
 def find_cuda_runtime(server: Path) -> Optional[Path]:
-    """Find the CUDA runtime DLL directory.
+    """Find the CUDA runtime library directory.
 
     llama.cpp's Windows CUDA build loads `ggml-cuda.dll` from the
     exe's own directory, and `cudart64_12.dll` from either the exe's
     directory or the PATH. If the runtime is elsewhere the server
     starts and then fails on the first CUDA call, which is a much
     worse failure than not starting at all.
+
+    ON LINUX THIS RETURNS None, AND THAT IS CORRECT.
+    ------------------------------------------------
+    The Linux CUDA build links against `libcudart.so` and
+    `libggml-cuda.so`, and those are provided by the NVIDIA container
+    runtime -- it bind-mounts the driver's libraries into the container
+    and patches the loader's cache at startup. There is nothing for this
+    function to find, and looking for a `cudart*.dll` would find nothing
+    on a Linux filesystem.
+
+    So the function returns None and the caller leaves PATH alone, which
+    is exactly right: the loader finds the libraries where the container
+    runtime put them.
+
+    The Windows branch is unchanged, because on Windows the DLL really
+    does have to sit next to the exe.
     """
+    if os.name != "nt":
+        return None
+
+    local = os.environ.get("LOCALAPPDATA")
     candidates = [
         server.parent,
         server.parent.parent / "cudart",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" / "opencode" /
-        "llamacpp" / "cudart",
+        (Path(local) / "Temp" / "opencode" / "llamacpp" / "cudart"
+         if local else None),
     ]
     for c in candidates:
         if c and c.exists() and any(c.glob("cudart*.dll")):
@@ -411,7 +490,7 @@ class LlamaServers:
                  discriminator_port: int = 8081,
                  generator_ctx: int = 4096,
                  discriminator_ctx: int = 2048,
-                 n_gpu_layers: int = 99,
+                 n_gpu_layers: Optional[int] = None,
                  d_gpu_layers: Optional[int] = None,
                  exe: Optional[Path] = None,
                  force_gpu: bool = False,
@@ -423,9 +502,13 @@ class LlamaServers:
         self.discriminator_port = discriminator_port
         self.generator_ctx = generator_ctx
         self.discriminator_ctx = discriminator_ctx
-        self.n_gpu_layers = n_gpu_layers
+        # None means "use the environment's default" (99 on a GPU host,
+        # 0 in a CPU-only container). An explicit int always wins.
+        self.n_gpu_layers = (DEFAULT_GPU_LAYERS if n_gpu_layers is None
+                             else n_gpu_layers)
         # D on the CPU frees the card for G entirely.
-        self.d_gpu_layers = d_gpu_layers if d_gpu_layers is not None else 99
+        self.d_gpu_layers = (DEFAULT_GPU_LAYERS if d_gpu_layers is None
+                             else d_gpu_layers)
         self.exe = exe
         # force_gpu: skip the "is the card already in use?" check.
         # Opt-in, never the default -- see start().

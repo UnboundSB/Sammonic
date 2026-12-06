@@ -1,0 +1,116 @@
+# =============================================================================
+# Sammonic -- local GPU compose
+# =============================================================================
+#
+# WHAT THIS IS FOR
+# ----------------
+# Running the SAME container that goes to Kubernetes, on the local machine,
+# with the GPU. The point is that the image is not a different artifact for
+# dev and prod -- if it works here, it works there, because it is the same
+# bytes.
+#
+#   docker compose up --build              # the API
+#   docker compose run --rm sidecar script --theme "a lighthouse at dusk" --minutes 5
+#
+# THE GPU
+# -------
+# The `deploy.resources.reservations.devices` block is the Compose form of
+# the NVIDIA container runtime's request. Without it the container gets no
+# GPU, and the code falls back to CPU -- a ~50x slowdown, with a warning
+# in the entrypoint log rather than a crash.
+#
+# The models are on a named volume, NOT a bind mount. A bind mount of
+# D:\sammonic-models works on Docker Desktop, but it needs the path to be
+# shared with WSL2, and it exposes the Windows filesystem to Linux in a
+# way that is slow for multi-gigabyte reads. The named volume is faster
+# and it is what the Kubernetes manifest uses too.
+#
+# THE MODELS VOLUME HAS TO BE POPULATED
+# --------------------------------------
+# A named volume starts EMPTY. On first run, copy the models in:
+#
+#   docker run --rm -v sammonic-models:/models -v D:\sammonic-models:/src:ro \
+#     alpine sh -c "cp -rn /src/. /models/ && cp -rn /root/.cache/huggingface/* /models/hf-cache/ 2>/dev/null; true"
+#
+# The entrypoint refuses to start with an empty models volume, and says
+# exactly which files it wanted.
+#
+# =============================================================================
+
+services:
+
+  # ------------------------------------------------------------------ api
+  sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sammonic:local
+    container_name: sammonic-sidecar
+    ports:
+      - "8765:8765"
+    volumes:
+      # The models. Named volume, not a bind mount -- see the header.
+      - sammonic-models:/models
+      # The dataset and the logs. A bind mount, because these are the
+      # user's own files and they must survive the container.
+      - ./dataset:/app/dataset
+      - ./AI/logs:/app/AI/logs
+    environment:
+      SAMMONIC_MODEL_DIR: /models
+      SAMMONIC_ROOT: /app
+      HF_HOME: /models/hf-cache
+      # Chatterbox and the GGUF loaders are offline-only in the container:
+      # a pod with no egress must not hang trying to reach huggingface.co
+      # for a model that is already on the volume.
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      # The sidecar's own listen address and port.
+      SAMMONIC_HOST: "0.0.0.0"
+      SAMMONIC_PORT: "8765"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      default:
+        aliases:
+          # The nginx config proxies /api to http://sammonic:8765/, and
+          # that name is what the Kubernetes Service is called. The
+          # alias makes the SAME name resolve here, so the web image is
+          # byte-identical in compose and in the cluster -- which is the
+          # entire point of running the same image in both.
+          - sammonic
+    # The sidecar keeps running after a job finishes, so the container
+    # must not be torn down. `--rm` is deliberately NOT used: the job
+    # subprocesses write their logs to AI/logs, and a container that
+    # disappears takes the diagnostics with it.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------------ web
+  # The Lit frontend, served as static files. It has no GPU and no
+  # backend logic of its own -- it talks to the sidecar over HTTP.
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    image: sammonic-web:local
+    container_name: sammonic-web
+    ports:
+      - "8080:80"
+    depends_on:
+      sidecar:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  sammonic-models:
+    name: sammonic-models

@@ -14,7 +14,12 @@
 # --- generation (needed by generate.py) ---
 torch==2.6.0+cu124
 torchaudio==2.6.0+cu124
-chatterbox-tts>=0.1.7
+#
+# chatterbox-tts is PINNED, not ranged. Its own metadata pins
+# transformers to an exact version, so a newer chatterbox would move
+# that pin and silently change the transformers version this repo is
+# measured against.
+chatterbox-tts==0.1.7
 pyloudnorm>=0.1.1
 numpy>=1.26,<2.0
 
@@ -27,7 +32,20 @@ peft>=0.14
 accelerate>=0.34
 datasets>=3.0
 bitsandbytes>=0.50
-transformers>=5.6
+#
+# transformers is PINNED to 5.2.0, and that pin is not arbitrary:
+#
+#   - chatterbox-tts 0.1.7 depends on transformers==5.2.0 exactly, so
+#     transformers>=5.6 makes the two requirements UNSATISFIABLE
+#     together. pip reports ResolutionImpossible and installs nothing.
+#   - 5.2.0 is the version this repo was measured against. Every trap
+#     documented in the notes below (the ModernBERT loss trap, the
+#     4-bit trap, the export trap) was observed ON 5.2.0.
+#
+# The previous "transformers>=5.6" was aspirational: it was never
+# actually installed, because it cannot be. The host has run 5.2.0 all
+# along, and the note below about peft's warning is about 5.2.0.
+transformers==5.2.0
 
 # --- discriminator (AI/discriminator/train.py) ---
 # The discriminator is a ModernBERT sequence classifier, so it needs nothing
@@ -64,7 +82,15 @@ langchain-text-splitters>=0.3
 # must handle both spellings (AI/check_4bit.py does).
 #
 # PEFT warns on transformers < 5.6; the installed 5.2.0 still works, so
-# upgrading transformers is optional but removes the warning.
+# upgrading transformers is optional but removes the warning. It is NOT
+# done here, because chatterbox-tts 0.1.7 pins transformers to exactly
+# 5.2.0 and the two cannot both be satisfied. The warning is the
+# cheaper problem.
+#
+# (It is also why the container installs chatterbox-tts with --no-deps:
+# chatterbox pulls gradio, which is a web framework the container has no
+# use for and which drags in a dozen more packages. The dependencies
+# that ARE needed are installed explicitly in the Dockerfile.)
 #
 # TR trl is NOT installed and is not currently needed: the generator trains
 # with a plain HF Trainer (AI/training/train_qlora.py) and the discriminator

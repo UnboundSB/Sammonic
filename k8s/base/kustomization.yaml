@@ -1,0 +1,54 @@
+# =============================================================================
+# Sammonic -- the base
+# =============================================================================
+#
+# The shape both deployments share: the API pod, the web frontend, and
+# the two volumes.
+#
+# The base does NOT request a GPU and does NOT set a node selector.
+# Whether there is a card is a property of the cluster, not of the
+# application, so it belongs in an overlay:
+#
+#   overlays/local/   a cluster with no card (kind, CI, a CPU node)
+#   overlays/gpu/     a cluster with an NVIDIA GPU
+#
+# Apply an overlay, never this base on its own.
+#
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - api.yaml
+  - web.yaml
+  - pvc.yaml
+
+# A label on every resource, for `kubectl get all -l part-of=sammonic`.
+#
+# `labels` with includeSelectors: false, NOT `commonLabels`.
+#
+# commonLabels adds the label to the SELECTORS as well, which means it
+# rewrites Deployment.spec.selector.matchLabels. That field is
+# IMMUTABLE after creation, so applying an overlay that adds a
+# commonLabel to a Deployment that is already running fails with:
+#
+#   The Deployment "sammonic" is invalid: spec.selector: Forbidden:
+#   field is immutable
+#
+# includeSelectors: false adds the label to the metadata and to the pod
+# template -- which is what it is for -- and leaves the selectors alone.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: sammonic
+    includeSelectors: false
+
+images:
+  # The image names are set here so that an overlay (or a `kustomize edit
+  # set image`) can retag them without touching the manifests. The
+  # default is the local tag, which is what `docker compose build`
+  # produces.
+  - name: sammonic
+    newName: sammonic
+    newTag: cpu
+  - name: sammonic-web
+    newName: sammonic-web
+    newTag: local

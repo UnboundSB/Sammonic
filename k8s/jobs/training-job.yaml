@@ -1,0 +1,198 @@
+# =============================================================================
+# Sammonic -- the training job
+# =============================================================================
+#
+# TRAINING IS A JOB, NOT A DEPLOYMENT
+# ===================================
+#
+# A training run is a batch job: it starts, it trains for hours, it
+# writes an adapter, it exits. A Deployment would restart it on failure,
+# which for a training run is the wrong behaviour -- if the run OOMs at
+# hour three, restarting it from scratch loses three hours and the
+# operator learns nothing, because the pod looks healthy.
+#
+# `backoffLimit: 0` says: fail once, and stay failed, so the failure is
+# visible and the operator decides what to do.
+#
+# THE GPU IS EXCLUSIVE
+# --------------------
+# `nvidia.com/gpu: 1` means this job cannot run while the API pod holds
+# the card. That is CORRECT and it is worth being explicit about the
+# consequence: while a training run is going, the API pod cannot serve
+# /script or /generate.
+#
+# The alternatives are worse:
+#
+#   - Sharing the card (time-slicing): the training run slows down
+#     unpredictably and a render can push it into an OOM at hour two.
+#   - A second GPU: not an option on a 6 GB laptop.
+#
+# So the workflow on a laptop is: finish what you are doing, then run the
+# training job, then wait. The job's logs are the progress.
+#
+# THE BACKOFF / RESTART MODEL
+# ---------------------------
+# A QLoRA run is checkpointed by the Trainer. To resume, pass
+# `--resume <adapter-dir>` in the args. The Job is deleted and recreated
+# with the new args; the adapter directory on the volume is what carries
+# the progress, not the pod.
+#
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sammonic-train-g
+  labels:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: train
+spec:
+  # Zero: a failed training run should STAY failed. A restart loop hides
+  # the error and burns the card.
+  backoffLimit: 0
+  # The pod is not deleted when the Job finishes, so the logs and the
+  # exit code stay inspectable.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sammonic
+        app.kubernetes.io/component: train
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: train
+          image: sammonic:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - "shell"
+            - "-c"
+            - |
+              set -e
+              echo "[job] starting the G fine-tune at $(date -Iseconds)"
+              python3.11 /app/AI/training/train_qlora.py \
+                --config /app/AI/training/config.yaml \
+                "$@"
+              echo "[job] finished at $(date -Iseconds)"
+          # The G trainer writes its adapter here, and the dataset it
+          # reads is on the volume. Both must survive the pod.
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: dataset
+              mountPath: /app/dataset
+            - name: logs
+              mountPath: /app/AI/logs
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              # 8 GiB of RAM is enough for a 3B model at seq 2048 with
+              # 4-bit NF4. The model is 2.78 GB on the card and the
+              # optimizer state is small; the CPU-side copies during
+              # tokenization are the larger consumer.
+              cpu: "4"
+              memory: 8Gi
+            requests:
+              cpu: "2"
+              memory: 4Gi
+      # A training run is long. The default 30s grace period would
+      # SIGKILL it mid-epoch.
+      #
+      # POD-level, not container-level: the latter is a schema error.
+      terminationGracePeriodSeconds: 600
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: sammonic-models
+        - name: dataset
+          persistentVolumeClaim:
+            claimName: sammonic-dataset
+        - name: logs
+          emptyDir: {}
+---
+# =============================================================================
+# The discriminator's training job
+# =============================================================================
+# SAME SHAPE, DIFFERENT MODEL. It is a separate file because the two
+# trainers have genuinely different resource profiles: D trains in bf16
+# (4-bit does NOT work for ModernBERT -- see AI/MODELS.md) and needs
+# 4.04 GB of the card at seq 2048, against G's 2.78 GB.
+#
+# It also has to be run BEFORE the G job, not after: the G training run
+# uses D as a reward signal in the later stages, and D has to exist first.
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sammonic-train-d
+  labels:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: train-d
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sammonic
+        app.kubernetes.io/component: train-d
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: train
+          image: sammonic:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - "shell"
+            - "-c"
+            - |
+              set -e
+              echo "[job] building the D training pairs"
+              python3.11 /app/AI/discriminator/train.py build --stage both
+              echo "[job] starting the D fine-tune at $(date -Iseconds)"
+              python3.11 /app/AI/discriminator/train.py train \
+                --config /app/AI/discriminator/config.yaml
+              echo "[job] finished at $(date -Iseconds)"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: dataset
+              mountPath: /app/dataset
+            - name: logs
+              mountPath: /app/AI/logs
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              cpu: "4"
+              # D's bf16 training needs MORE RAM than G's 4-bit: the
+              # optimizer state is in fp32 for 395M parameters, and the
+              # activations at seq 2048 are not quantized.
+              memory: 12Gi
+            requests:
+              cpu: "2"
+              memory: 8Gi
+      # A training run is long. The default 30s grace period would
+      # SIGKILL it mid-epoch.
+      #
+      # POD-level, not container-level: the latter is a schema error.
+      terminationGracePeriodSeconds: 600
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: sammonic-models
+        - name: dataset
+          persistentVolumeClaim:
+            claimName: sammonic-dataset
+        - name: logs
+          emptyDir: {}

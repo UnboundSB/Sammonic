@@ -113,8 +113,22 @@ DEFAULT_D_GGUF_DIR = ROOT / "AI" / "discriminator" / "gguf"
 
 # llama.cpp's binaries. Overridable so the tool can find them wherever the
 # user unpacked them.
-LLAMA_CPP_DIR = Path(os.environ.get("LLAMA_CPP_DIR") or
-                     r"C:\Users\UnboundSB\AppData\Local\Temp\opencode\llamacpp\llama")
+#
+# THE DEFAULT IS PLATFORM-DEPENDENT. On Windows it is the local temp
+# checkout; in the container it is /opt/llamacpp, which is where the
+# Dockerfile's builder stage puts the Linux build.
+#
+# A hard-coded Windows path here would break the container's export route
+# with "llama-quantize not found", even though the binary is present and
+# correct at /opt/llamacpp/llama-quantize.
+if os.environ.get("LLAMA_CPP_DIR"):
+    _llama_default = os.environ["LLAMA_CPP_DIR"]
+elif os.name == "nt":
+    _llama_default = (r"C:\Users\UnboundSB\AppData\Local\Temp\opencode"
+                      r"\llamacpp\llama")
+else:
+    _llama_default = "/opt/llamacpp"
+LLAMA_CPP_DIR = Path(_llama_default)
 
 # llama.cpp's source checkout, used (when present) to read the canonical
 # pre-tokenizer probe string and its probe-hash table. Optional: we ship a
@@ -786,7 +800,12 @@ def needs_f32(gguf_name, array):
 
 # ------------------------------------------------------------------ quantize
 def find_llama_quantize():
-    """Locate llama-quantize.exe."""
+    """Locate llama-quantize.
+
+    Both spellings are tried on both platforms: `llama-quantize.exe` on
+    Windows, `llama-quantize` on Linux. The container's Dockerfile builds
+    the Linux one and puts it at /opt/llamacpp.
+    """
     env = os.environ.get("LLAMA_QUANTIZE")
     if env and Path(env).exists():
         return Path(env)
@@ -794,7 +813,12 @@ def find_llama_quantize():
     candidates = [
         LLAMA_CPP_DIR / "llama-quantize.exe",
         LLAMA_CPP_DIR / "llama-quantize",
+        # The container's install location, when LLAMA_CPP_DIR was not
+        # overridden.
+        Path("/opt/llamacpp/llama-quantize"),
+        Path("/opt/llamacpp/llama-quantize.exe"),
         Path(shutil.which("llama-quantize") or ""),
+        Path(shutil.which("llama-quantize.exe") or ""),
     ]
     for c in candidates:
         if c and Path(c).exists():

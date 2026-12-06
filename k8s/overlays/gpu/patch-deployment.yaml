@@ -1,0 +1,79 @@
+# =============================================================================
+# Sammonic -- the API + pipeline pod, on a cluster WITH a GPU
+# =============================================================================
+#
+# WHAT THIS OVERLAY IS FOR
+# ------------------------
+# A real deployment: a cluster with an NVIDIA GPU and the NVIDIA device
+# plugin installed. This is the overlay that goes to production.
+#
+# WHAT IT CHANGES FROM THE BASE
+# -----------------------------
+#   1. the pod requests nvidia.com/gpu: 1 -- this is what makes the
+#      scheduler put it on a node that has a card, and it is EXCLUSIVE
+#   2. a node selector and a toleration, so the pod can land on a
+#      GPU node even if it is tainted
+#   3. the models come from the PVC, populated out of band
+#   4. the service stays ClusterIP, fronted by the web ingress
+#
+# THE EXCLUSIVE GPU REQUEST
+# --------------------------
+# `nvidia.com/gpu: 1` means a second pod asking for a GPU waits for the
+# first. That is the behaviour we want, and the cluster enforces it
+# rather than our lease doing it.
+#
+# The consequence worth stating out loud: while a training Job runs,
+# the API pod cannot serve /script or /generate. On a laptop the
+# workflow is finish-then-train-then-wait. Sharing the card via
+# time-slicing makes the training run's speed unpredictable and lets a
+# render push it over the edge at hour two.
+#
+# THE MODELS COME FROM THE PVC
+# ----------------------------
+# The `gpu` overlay does NOT use the init container. On a real cluster
+# the models belong on a persistent volume: they are 8 GB, they change
+# when a model is retrained, and a PVC survives a pod restart without
+# re-pulling anything.
+#
+# Populate it out of band:
+#
+#   kubectl cp <models-dir>/. <ns>/<pod>:/models/ -c <container>
+#   # or a copy job, or an object-store sync
+#
+# and the entrypoint refuses to start with an empty models volume,
+# naming the files it wanted.
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sammonic
+spec:
+  template:
+    spec:
+      # The node must HAVE a card. The NVIDIA device plugin adds this
+      # label to every GPU node it manages.
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      # GPU nodes are commonly tainted so that only pods that ask for
+      # a card land on them. Without the toleration, the pod would be
+      # scheduled onto the node and then evicted by the taint manager.
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: sidecar
+          resources:
+            limits:
+              # THE GPU. This is the scheduling constraint.
+              nvidia.com/gpu: "1"
+              # The CPU and memory limits are DELIBERATELY generous and
+              # NOT tied to the GPU. The GPU is the scarce resource; the
+              # CPU is not, and a tight CPU limit makes llama.cpp's
+              # prompt evaluation the bottleneck instead of the GPU.
+              cpu: "4"
+              memory: 8Gi
+            requests:
+              cpu: "1"
+              memory: 4Gi

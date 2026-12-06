@@ -1,0 +1,118 @@
+# =============================================================================
+# Sammonic -- the web frontend
+# =============================================================================
+#
+# The frontend is a static site. No GPU, no backend logic, no state. It
+# talks to the sidecar through nginx's /api proxy, so it does not need to
+# know where the sidecar is.
+#
+# TWO REPLICAS ON PURPOSE
+# -----------------------
+# This is the one component that CAN be scaled: it holds nothing. Two
+# replicas means the UI survives a node drain, and it costs nothing --
+# there is no GPU, no model and no session state.
+#
+# The contrast with the API pod is the point: the API pod is one replica
+# because the GPU is exclusive; the web pod is two because it is not.
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sammonic-web
+  labels:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sammonic
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sammonic
+        app.kubernetes.io/component: web
+    spec:
+      containers:
+        - name: web
+          image: sammonic-web:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 80
+          resources:
+            requests:
+              cpu: "50m"
+              memory: 64Mi
+            limits:
+              cpu: "500m"
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+      # A web pod has nothing to flush on shutdown.
+      terminationGracePeriodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sammonic-web
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sammonic
+    app.kubernetes.io/component: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# =============================================================================
+# The ingress
+# =============================================================================
+# The frontend is the only thing that should be reachable from outside
+# the cluster. The sidecar's Service stays ClusterIP, and the browser
+# reaches it through nginx's /api proxy -- so the sidecar's own address
+# is never exposed.
+#
+# The ingress class is left as a comment because it is cluster-specific:
+# `nginx`, `traefik`, `istio` and cloud-proprietary classes all differ,
+# and a manifest that hard-codes one fails to apply everywhere else.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sammonic
+  labels:
+    app.kubernetes.io/name: sammonic
+  annotations:
+    # WebSocket support for the job progress stream, if the frontend
+    # ever uses one. Harmless if it does not.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  # ingressClassName: nginx      <-- set this for your cluster
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sammonic-web
+                port:
+                  number: 80

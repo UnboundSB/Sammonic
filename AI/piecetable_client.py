@@ -23,10 +23,24 @@ import threading
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SAMMONIC_ROOT") or str(Path(__file__).resolve().parent.parent))
+
+# The shared library, in whichever form the platform uses.
+#
+# Windows: a .dll (MinGW's libpiecetable.dll or MSVC's piecetable.dll).
+# Linux:   a .so, which the Dockerfile builds at build time.
+#
+# Both lists are searched on both platforms. The cost is a few stat calls
+# that fail; the cost of MISSING the library is that every /edit/* route
+# returns 503 and the editor is silently dead -- which is the kind of
+# failure that gets blamed on the frontend.
 DLL_CANDIDATES = [
+    # --- Windows ---
     ROOT / "app" / "cpp" / "build" / "libpiecetable.dll",   # MinGW / g++
     ROOT / "app" / "cpp" / "build" / "Release" / "piecetable.dll",  # MSVC
     ROOT / "app" / "cpp" / "build" / "Debug" / "piecetable.dll",
+    # --- Linux (the container's build output) ---
+    ROOT / "app" / "cpp" / "build" / "libpiecetable.so",
+    ROOT / "app" / "cpp" / "build" / "piecetable.so",
 ]
 
 

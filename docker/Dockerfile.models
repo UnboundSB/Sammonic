@@ -1,0 +1,64 @@
+# =============================================================================
+# Sammonic -- the models image
+# =============================================================================
+#
+# WHAT THIS IS
+# ------------
+# An image that carries the models, so that a Kubernetes cluster can
+# obtain them without anyone having to hand-copy files into a volume.
+#
+# THE BUILD CONTEXT IS THE STAGED DIRECTORY, NOT THE REPO
+# -------------------------------------------------------
+#   python AI/export/stage_models.py --stage D:/sammonic-models/cluster
+#   docker build -f docker/Dockerfile.models -t sammonic-models:local \
+#       D:/sammonic-models/cluster
+#
+# The context is the staged directory because that is where the weights
+# are. The Dockerfile lives in the repo, and `docker build -f` accepts a
+# Dockerfile outside the context.
+#
+# WHY AN IMAGE AND NOT A PVC
+# --------------------------
+# On a real GPU cluster, the models belong on a PersistentVolumeClaim:
+# they are 8 GB, they change when a model is retrained, and a PVC
+# survives a pod restart without re-pulling anything. That is the
+# production route -- see k8s/overlays/gpu.
+#
+# But a PVC has to be populated by something, and on a laptop cluster
+# that something is usually a person with a USB drive. The models image
+# removes the human from the loop: an init container carries the weights
+# in and copies them into the shared volume, and the pod comes up with a
+# working pipeline the first time.
+#
+# It is also the honest way to ship a model to a cluster that has no
+# registry: the image is loaded with `kind load docker-image` or pushed
+# with `docker push`, and the cluster pulls it like anything else.
+#
+# WHAT IS IN HERE
+# ---------------
+#   /models/gguf/*.gguf          the generator and the discriminator
+#   /models/hf-cache/hub/...     the Chatterbox Turbo weights, in the
+#                                HuggingFace cache layout, so that
+#                                snapshot_download resolves them with
+#                                HF_HUB_OFFLINE=1
+#
+# =============================================================================
+
+FROM ubuntu:22.04
+
+# The model files are read-only data. They need no runtime, no python
+# and no apt packages -- which is the point: this image is a carrier,
+# not an application.
+#
+# `chown` to the same UID the app image uses (10001), because the init
+# container copies them into a volume that the app container then reads
+# as a non-root user. A file owned by root with mode 0600 would be
+# unreadable, and the symptom would be "permission denied" on a file
+# that is plainly there.
+COPY --chown=10001:10001 gguf/ /models/gguf/
+COPY --chown=10001:10001 hf-cache/ /models/hf-cache/
+COPY --chown=10001:10001 models.json /models/models.json
+
+# The manifest, so an operator can see what a given image carries
+# without opening it.
+CMD ["cat", "/models/models.json"]

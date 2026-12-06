@@ -120,6 +120,70 @@
 #     the GPU lease is held by a_terminal_job (pid 19744, since 12:47:04).
 #
 # =============================================================================
+# THE CONTAINER SHAPE -- ONE POD, ONE GPU
+# =============================================================================
+#
+# The container and Kubernetes manifests are in Dockerfile/, docker/ and k8s/.
+# The architectural decision that matters is recorded here, because it is
+# FORCED BY THE HARDWARE and not by taste.
+#
+# THE CARD IS 6 GB, AND EVERYTHING THAT WANTS IT IS A LARGE FRACTION:
+#
+#     G server (Q4_K_M)      2.77 GB + 0.47 GB KV at ctx 4096
+#     D server (bf16)        0.80 GB
+#     Chatterbox TTS         ~2.5 GB
+#     G training (QLoRA)     2.78 GB
+#     D training (bf16)      4.04 GB at seq 2048
+#
+# G + D + TTS at once is 6.5 GB and does not fit. G + D fits (4.04 GB) --
+# which is why the pipeline runs the two servers together and STOPS them
+# before the renderer starts. That sequencing is the design.
+#
+# So the pod runs the SIDECAR, and the sidecar spawns the servers and the
+# renderer as child processes, sequentially. The container is the unit of
+# deployment; the GPU work is the unit of scheduling.
+#
+# WHY NOT ONE POD PER MODEL
+# --------------------------
+# It looks cleaner and it does not work. Three pods on one 6 GB card means
+# three CUDA contexts (~500 MB each) plus their models, and Kubernetes does
+# not know that G and TTS cannot be resident at the same time. The failure
+# is an OOM in whichever container lost the race, and the OOM message names
+# the container, not the cause.
+#
+# `nvidia.com/gpu: 1` is EXCLUSIVE. A second pod asking for a GPU waits
+# for the first. That is the behaviour we want, and the cluster enforces it
+# rather than our lease doing it. The lease (AI/gpu_lock.py) still matters,
+# because it serializes jobs WITHIN the pod -- two /script requests at
+# once, or a /train during a /script.
+#
+# The consequence worth stating out loud: while a training Job runs, the
+# API pod cannot serve /script or /generate. On a laptop the workflow is
+# finish-then-train-then-wait. Sharing the card via time-slicing makes the
+# training run's speed unpredictable and lets a render push it over the edge
+# at hour two.
+#
+# LLAMA.CPP IS BUILT FROM SOURCE AT A PINNED COMMIT
+# -------------------------------------------------
+# The Windows build the repo uses is `llama-server.exe` with a CUDA runtime
+# DLL beside it. Neither exists on Linux, and there is no prebuilt Linux
+# +CUDA binary guaranteed to match the llama.cpp revision the GGUF
+# converters were validated against (b12921).
+#
+# Building at a PINNED COMMIT is the only way to get a server guaranteed to
+# agree with AI/export/. If the two disagree on a tensor layout, the symptom
+# is a model that scores differently from the one that was measured -- the
+# kind of bug that is invisible until the output is wrong.
+#
+# The pin is a commit SHA, not a branch and not a tag: a branch changes
+# silently, and a tag can be force-pushed.
+#
+# WHAT IS NOT IN THE IMAGE
+# ------------------------
+# The models (8+ GB, and they change on every training run) and the dataset
+# (the user's own story content). Both are mounted. See .dockerignore.
+#
+# =============================================================================
 # THE LENGTH INSTRUCTION -- MEASURED, NOT GUESSED
 # =============================================================================
 #

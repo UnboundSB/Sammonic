@@ -122,6 +122,28 @@ DaVinci Resolve holds ~800 MB permanently, so both a per-process sum and a
 blanket threshold are wrong. `--force-gpu` skips the check for a deliberate
 test; it is opt-in and never the default.
 
+### 10. Containers (`Dockerfile`, `docker/`, `k8s/`)
+The whole thing — API, pipeline, GGUF export, training — in a container, with
+the models on a mounted volume rather than baked into the image.
+
+```bash
+docker compose build && docker compose up -d      # API on :8765, web on :8080
+docker compose run --rm sidecar script --theme "a lighthouse at dusk" --minutes 5
+```
+
+llama.cpp is **built from source at a pinned commit** inside the image, because
+the Windows build has no Linux equivalent and the GGUF converters were
+validated against a specific llama.cpp revision.
+
+On Kubernetes it is **one pod, one GPU** — the sidecar spawns the servers and
+the renderer as child processes, sequentially, exactly as on the laptop.
+Splitting G, D and TTS into separate pods looks cleaner and does not work:
+Kubernetes does not know that G and TTS cannot be resident at once, so you
+get an OOM in whichever container lost the race.
+
+See `docker/README.md` for the full runbook, the four Windows assumptions that
+had to be fixed, and what was verified under real Linux.
+
 ## Layout
 
 ```
@@ -137,6 +159,9 @@ dataset/SCHEMA.md      dataset contract + sourcing plan
 app/cpp/               piece-table engine + C ABI + tests
 app/web/               Lit frontend
 AI/                    sidecar, dataset pipeline, training, model
+Dockerfile             the API + pipeline image
+docker/                entrypoint, nginx, the web image, the runbook
+k8s/                   the Kubernetes manifests
 ```
 
 ## Requirements

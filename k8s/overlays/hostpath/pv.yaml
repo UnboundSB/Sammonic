@@ -1,0 +1,82 @@
+# =============================================================================
+# Sammonic -- the models volume, single-node route
+# =============================================================================
+#
+# THIS IS THE LAPTOP ROUTE. It mounts the models that are ALREADY on the
+# machine, with no copy and no 8 GB transfer.
+#
+# WHY IT IS AN OVERLAY AND NOT A SEPARATE MANIFEST
+# -------------------------------------------------
+# The base already declares the two PersistentVolumeClaims. This overlay
+# binds them to hostPath PersistentVolumes instead of letting the
+# cluster's default provisioner create them. Declaring the same PVC
+# twice in two files would mean applying one and then the other, and the
+# second would fight the first over the binding.
+#
+# ON WINDOWS
+# ----------
+# The hostPath for a Windows node is a Windows path, and the node must
+# have the filesystem shared with the containers. The Linux-side path
+# under /mnt/host is what the kubelet presents to the pod:
+#
+#   Windows:  D:\sammonic-models
+#             -> /mnt/host/d/sammonic-models
+#
+# The letter becomes lowercase and the colon becomes a slash. This is
+# the Docker Desktop convention and it is what the kubelet's path
+# translation produces.
+#
+# ON LINUX
+# --------
+# Just the path. /mnt/sammonic-models or wherever it lives.
+#
+# THE DATA DIRECTORY
+# ------------------
+# The dataset is the user's own story content. It is mounted at
+# /app/dataset so that a trained adapter, a rebuilt dataset and a
+# generated script all survive the pod. It is NOT in the image -- see
+# .dockerignore.
+#
+# =============================================================================
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sammonic-models-hostpath
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  capacity:
+    storage: 12Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    # CHANGE THIS to your models directory.
+    #
+    # Windows (Docker Desktop / WSL2):  D:\sammonic-models
+    #                                   -> /mnt/host/d/sammonic-models
+    # Linux:                            /mnt/sammonic-models
+    path: /mnt/host/d/sammonic-models
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sammonic-dataset-hostpath
+  labels:
+    app.kubernetes.io/name: sammonic
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    # The dataset and the logs. This is the user's own material, so it
+    # lives on the host where the user can reach it.
+    #
+    # Windows:  D:\hypno maker\dataset
+    #           -> /mnt/host/d/hypno maker/dataset
+    # Linux:    /mnt/hypno-maker/dataset
+    path: /mnt/host/d/hypno maker/dataset
+    type: DirectoryOrCreate
