@@ -73,6 +73,16 @@ ROOT = Path(os.environ.get("SAMMONIC_ROOT") or
             str(Path(__file__).resolve().parent.parent.parent))
 sys.path.insert(0, str(ROOT))
 
+# The cross-process GPU lease.
+#
+# This file is where the pipeline takes the card, so it is where the card
+# has to be claimed. Without it, a `run_script.py` in one terminal and a
+# `train_qlora.py` in another both believe they own 6 GB, and one of them
+# discovers that the hard way -- as an OOM, twenty minutes into a run.
+#
+# See AI/gpu_lock.py for why this is a file lock and not a threading.Lock.
+from AI.gpu_lock import GpuBusy, GpuLease, NEED_SERVERS_MB  # noqa: E402
+
 LOG_DIR = ROOT / "AI" / "logs"
 
 # --- where the things live --------------------------------------------
@@ -403,7 +413,9 @@ class LlamaServers:
                  discriminator_ctx: int = 2048,
                  n_gpu_layers: int = 99,
                  d_gpu_layers: Optional[int] = None,
-                 exe: Optional[Path] = None):
+                 exe: Optional[Path] = None,
+                 force_gpu: bool = False,
+                 lock_timeout: float = 0.0):
         self.generator_gguf = Path(generator_gguf) if generator_gguf else DEFAULT_G_GGUF
         self.discriminator_gguf = (Path(discriminator_gguf)
                                    if discriminator_gguf else None)
@@ -415,6 +427,13 @@ class LlamaServers:
         # D on the CPU frees the card for G entirely.
         self.d_gpu_layers = d_gpu_layers if d_gpu_layers is not None else 99
         self.exe = exe
+        # force_gpu: skip the "is the card already in use?" check.
+        # Opt-in, never the default -- see start().
+        self.force_gpu = force_gpu
+        # How long to wait for the GPU lease before giving up. Zero means
+        # fail immediately with a message naming the holder.
+        self.lock_timeout = lock_timeout
+        self.lease: Optional[GpuLease] = None
         self.generator: Optional[LlamaServer] = None
         self.discriminator: Optional[LlamaServer] = None
 
@@ -439,29 +458,63 @@ class LlamaServers:
                 "Run: python AI/export/export_gguf.py export --model "
                 "<checkpoint> --arch llama")
 
-        self.generator = LlamaServer(
-            "generator", exe, Path(self.generator_gguf),
-            self.generator_port, ctx_size=self.generator_ctx,
-            n_gpu_layers=self.n_gpu_layers,
-            extra=["--jinja"])
-        self.generator.start()
+        # CLAIM THE CARD BEFORE SPAWNING ANYTHING.
+        #
+        # The lease is taken here, not in the caller, because this is the
+        # exact moment the VRAM is about to be committed. Taking it later
+        # would leave a window where two processes both think they are
+        # starting, and on a 6 GB card both can fit far enough to look
+        # healthy and then fail together.
+        #
+        # `force_gpu` exists because a person at the keyboard sometimes
+        # knows the card is theirs to use (a benchmark run, a deliberate
+        # test of "what happens when it is tight"). It is opt-in and it
+        # is never the default.
+        self.lease = GpuLease(
+            "serve",
+            owner=f"llama-server:{self.generator_port}",
+            force=bool(self.force_gpu),
+            timeout=float(self.lock_timeout),
+            need_mb=NEED_SERVERS_MB,
+        )
+        try:
+            self.lease.acquire()
+        except GpuBusy as exc:
+            # The lease failed, so nothing was started. Say exactly why and
+            # stop -- do not fall through and start a server that is going
+            # to fight whatever holds the card.
+            raise RuntimeError(f"cannot start the servers: {exc}") from exc
+        note(f"GPU lease acquired ({self.lease.owner})")
 
-        if self.discriminator_gguf and Path(self.discriminator_gguf).exists():
-            self.discriminator = LlamaServer(
-                "discriminator", exe, Path(self.discriminator_gguf),
-                self.discriminator_port, ctx_size=self.discriminator_ctx,
-                n_gpu_layers=self.d_gpu_layers,
-                extra=["--pooling", "rank", "--reranking"])
-            try:
-                self.discriminator.start()
-            except Exception as e:
-                # D is a quality gate, not a safety gate. If it will not
-                # come up, the run continues without it and says so.
-                note(f"discriminator failed to start: {e}")
-                note("continuing WITHOUT D -- the lint gate is the only gate")
-                self.discriminator = None
-        elif self.discriminator_gguf:
-            note(f"discriminator GGUF not found: {self.discriminator_gguf}")
+        try:
+            self.generator = LlamaServer(
+                "generator", exe, Path(self.generator_gguf),
+                self.generator_port, ctx_size=self.generator_ctx,
+                n_gpu_layers=self.n_gpu_layers,
+                extra=["--jinja"])
+            self.generator.start()
+
+            if self.discriminator_gguf and Path(self.discriminator_gguf).exists():
+                self.discriminator = LlamaServer(
+                    "discriminator", exe, Path(self.discriminator_gguf),
+                    self.discriminator_port, ctx_size=self.discriminator_ctx,
+                    n_gpu_layers=self.d_gpu_layers,
+                    extra=["--pooling", "rank", "--reranking"])
+                try:
+                    self.discriminator.start()
+                except Exception as e:
+                    # D is a quality gate, not a safety gate. If it will not
+                    # come up, the run continues without it and says so.
+                    note(f"discriminator failed to start: {e}")
+                    note("continuing WITHOUT D -- the lint gate is the only gate")
+                    self.discriminator = None
+            elif self.discriminator_gguf:
+                note(f"discriminator GGUF not found: {self.discriminator_gguf}")
+        except Exception:
+            # A failed start must not leave the lease held -- otherwise
+            # every later run is blocked by a process that is not running.
+            self.stop()
+            raise
 
         return self
 
@@ -472,6 +525,12 @@ class LlamaServers:
         if self.generator:
             self.generator.stop()
             self.generator = None
+        if self.lease is not None:
+            try:
+                self.lease.release()
+            except Exception:
+                pass
+            self.lease = None
 
     def __enter__(self):
         return self.start()

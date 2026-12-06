@@ -38,6 +38,10 @@ sys.path.insert(0, str(ROOT))
 
 from AI.datapipeline.build_dataset import SYSTEM_PROMPT, lint_paragraphs  # noqa: E402
 
+# The cross-process GPU lease. The model is loaded onto the card, so it
+# claims it first -- and gives it back on every exit path.
+from AI.gpu_lock import GpuBusy, GpuLease, NEED_INFERENCE_MB  # noqa: E402
+
 DEFAULT_ADAPTER = ROOT / "AI" / "model" / "adapters"
 MERGED_DIR = ROOT / "AI" / "model" / "merged"
 DEFAULT_CONFIG = ROOT / "AI" / "training" / "config.yaml"
@@ -173,6 +177,11 @@ def main(argv=None):
                     help="verify adapter and library availability without "
                          "loading weights or touching the GPU")
     ap.add_argument("--max-new-tokens", type=int, default=2200)
+    ap.add_argument("--force-gpu", action="store_true",
+                    help="take the card even if something else is using it "
+                         "(the lease still serializes Sammonic jobs)")
+    ap.add_argument("--lock-timeout", type=float, default=0.0,
+                    help="seconds to wait for the GPU lease (0 = fail now)")
     args = ap.parse_args(argv)
 
     try:
@@ -180,7 +189,9 @@ def main(argv=None):
             note(f"root: {ROOT}")
             return dry_run()
         generate(args.theme, args.adapter, args.out, args.max_new_tokens,
-                 base_only=args.base_only)
+                 base_only=args.base_only,
+                 force_gpu=args.force_gpu,
+                 lock_timeout=args.lock_timeout)
         return 0
     except InferenceError as exc:
         print(f"\nINFERENCE REFUSED: {exc}", file=sys.stderr, flush=True)
@@ -192,7 +203,7 @@ def main(argv=None):
 
 def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
              temperature=0.8, top_p=0.9, repetition_penalty=1.05,
-             base_only=False):
+             base_only=False, force_gpu=False, lock_timeout=0.0):
     try:
         import torch
         from peft import PeftModel
@@ -208,6 +219,42 @@ def generate(theme, adapter_dir=None, out=None, max_new_tokens=2200,
         note("running the BASE model: no adapter. Fine-tuning is not what "
              "you want for a finished script -- this mode exists to "
              "bootstrap a corpus to fine-tune on.")
+
+    # CLAIM THE CARD BEFORE LOADING THE WEIGHTS.
+    #
+    # This path loads G in bf16, which is 6.9 GB of weights on a 6 GB card
+    # -- it only fits because device_map="auto" offloads most of it to the
+    # CPU. It still uses the card, and it must not do so while a training
+    # run holds 2.78 GB of it. The lease is taken before the load so the
+    # answer arrives in a second rather than after a multi-minute load
+    # that then thrashes.
+    lease = GpuLease("inference", owner="model_inference",
+                     force=bool(force_gpu),
+                     timeout=float(lock_timeout),
+                     need_mb=NEED_INFERENCE_MB)
+    try:
+        lease.acquire()
+    except GpuBusy as exc:
+        raise InferenceError(f"cannot start inference: {exc}") from exc
+    note(f"GPU lease acquired ({lease.owner})")
+
+    try:
+        return _generate_impl(model_id, path, kind, base_only, theme,
+                              max_new_tokens, temperature, top_p,
+                              repetition_penalty, out)
+    finally:
+        # Every exit path gives the card back.
+        lease.release()
+        note("GPU lease released")
+
+
+def _generate_impl(model_id, path, kind, base_only, theme,
+                   max_new_tokens, temperature, top_p,
+                   repetition_penalty, out):
+    """The part that needs the GPU. Called with the card already claimed."""
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     if tokenizer.pad_token is None:

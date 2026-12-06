@@ -43,6 +43,83 @@
 # See AI/chains/README.md for the wiring, the VRAM budget and the traps.
 #
 # =============================================================================
+# THE GPU IS LEASED -- AND THE FIRST VERSION OF THE LEASE DID NOT WORK
+# =============================================================================
+#
+# The card is 6 GB. Everything Sammonic does on it is a large fraction of it:
+#
+#     G server (Q4_K_M)      2.77 GB weights + 0.47 GB KV at ctx 4096
+#     D server (bf16)        0.80 GB weights
+#     G training (QLoRA)     2.78 GB
+#     D training (bf16)      4.04 GB at seq 2048
+#
+# Two at once does not fit. Not "is slow" -- DOES NOT FIT. The pairs add to
+# 6.8, 7.3 and 8.8 GB against ~5.9 GB usable.
+#
+# AI/gpu_lock.py takes a CROSS-PROCESS lease before any of that happens.
+# Every GPU entry point claims it: serve.py (and so run_script.py),
+# train_qlora.py, discriminator/train.py, model/inference.py, the in-process
+# Torch scorer, and the sidecar's /train, /generate and /script routes.
+#
+# WHY IT IS AN OS FILE LOCK AND NOT A SENTINEL FILE
+# --------------------------------------------------
+# A sentinel file (create-if-not-exists, delete on release) survives a crash.
+# A crashed training run would then leave the card locked until somebody
+# noticed and deleted a file by hand. An OS lock is released by the kernel
+# when the process dies. MEASURED: a SIGKILLed holder releases the lease
+# immediately, and the next process acquires it.
+#
+# THE SIDE'S ORIGINAL LOCK WAS THE WRONG KIND
+# -------------------------------------------
+# The sidecar had a `threading.Lock`. It serializes jobs inside ONE sidecar
+# process. It cannot see a llama-server started from a terminal, a trainer
+# run directly, a run_script.py run directly, or a second copy of the
+# sidecar. It passed every in-process test and still let two jobs collide.
+# A lock that is only tested in-process is exactly the kind of lock that
+# does not work -- so the selftest now spawns real subprocesses.
+#
+# THE WINDOWS BYTE-OFFSET TRAP (this one bit, and it was invisible)
+# ----------------------------------------------------------------
+# `msvcrt.locking` locks a byte range starting at the RAW OS file position.
+# Python's buffered `seek()` does not move that position:
+#
+#     fh = open(path, 'a+b')
+#     fh.seek(0)                          # python pos = 0
+#     fh.read(1); fh.seek(0)              # python pos = 0
+#     os.lseek(fh.fileno(), 0, SEEK_CUR)  # RAW OS pos = 10  <-- !
+#
+# So the lock was taken at byte 10. And because the lock file was opened in
+# append mode and grew on every write, EVERY PROCESS LOCKED A DIFFERENT
+# BYTE. The first two-process test passed -- both saw the same file size --
+# and then the lock silently stopped working: a second process was ALLOWED
+# to take the lease while the first held it.
+#
+# The fix is a raw `os.open` descriptor with an explicit `os.lseek(fd, 0,
+# SEEK_SET)`, and a ONE-BYTE lock file so byte 0 is the only possible range.
+#
+# THE CHECK IS FREE MEMORY, NOT "IS SOMEONE ELSE USING IT"
+# ----------------------------------------------------------
+# An earlier version summed per-process usage. That was wrong in BOTH
+# directions:
+#
+#   - Windows reports per-process VRAM as "N/A". A game holding 3 GB looked
+#     like 0 MB, so the check passed right before the OOM.
+#   - An idle DaVinci Resolve holds ~800 MB permanently. A blanket
+#     "someone else is using more than 512 MB" threshold would refuse every
+#     job and train the person to always pass --force-gpu. A guard that
+#     cries wolf is worse than no guard.
+#
+# So each operation declares what it needs (NEED_SERVERS_MB 4500,
+# NEED_D_FULL_MB 4400, NEED_G_LORA_MB 3000, NEED_INFERENCE_MB 1600) and
+# the preflight asks `free >= need`. `memory.used` from nvidia-smi is
+# authoritative and does not care about attribution; the process list is
+# collected only to make the ERROR MESSAGE good.
+#
+# The holder is named in the refusal, which is the whole point:
+#
+#     the GPU lease is held by a_terminal_job (pid 19744, since 12:47:04).
+#
+# =============================================================================
 # THE LENGTH INSTRUCTION -- MEASURED, NOT GUESSED
 # =============================================================================
 #

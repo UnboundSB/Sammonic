@@ -98,6 +98,12 @@ ROOT = Path(os.environ.get("SAMMONIC_ROOT") or
             str(Path(__file__).resolve().parent.parent.parent))
 sys.path.insert(0, str(ROOT))
 
+# The cross-process GPU lease. The in-process scorer shares the card with
+# whatever else is running -- a training run, a server from another
+# terminal -- and on a 6 GB card the collision is an OOM with no
+# explanation. See AI/gpu_lock.py.
+from AI.gpu_lock import GpuLease, NEED_TORCH_D_MB  # noqa: E402
+
 # The pair separator. Must match the script's paragraph delimiter so the
 # two halves read as one continuous passage.
 PAIR_SEPARATOR = "\n\n"
@@ -283,12 +289,33 @@ class TorchDiscriminator:
 
     def __init__(self, model_path: str, device: str = "cuda",
                  dtype: str = "bfloat16", max_length: int = 2048,
-                 threshold: float = 0.5):
+                 threshold: float = 0.5, force_gpu: bool = False,
+                 lock_timeout: float = 0.0):
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
         self.torch = torch
         self.threshold = threshold
+
+        # CLAIM THE CARD BEFORE LOADING THE WEIGHTS.
+        #
+        # This scorer lives in the SAME process as the generator chain, and
+        # the pipeline runs them one after another -- but a second process
+        # (a training run, a server started from a terminal) can be on the
+        # card at the same time. On a 6 GB card, D at 0.80 GB on top of
+        # G's 2.77 GB is 3.57 GB and fits; D on top of a 4.04 GB
+        # training run is 4.84 GB and does not.
+        #
+        # The lease is released when the scorer is closed. The pipeline
+        # closes it after the run; if it is never closed, the OS releases
+        # the lock when the process exits, so a forgotten scorer cannot
+        # block the card forever.
+        self._lease = None
+        if str(device).startswith("cuda"):
+            self._lease = GpuLease("discriminator", owner="torch_discriminator",
+                                   force=force_gpu, timeout=lock_timeout,
+                                   need_mb=NEED_TORCH_D_MB)
+            self._lease.acquire()
 
         torch_dtype = getattr(torch, dtype)
         self.tokenizer = AutoTokenizer.from_pretrained(model_path)
@@ -298,6 +325,21 @@ class TorchDiscriminator:
         self.model.eval()
         self.device = device
         self.max_length = max_length
+
+    def close(self):
+        """Give the card back. Safe to call more than once."""
+        if self._lease is not None:
+            try:
+                self._lease.release()
+            except Exception:
+                pass
+            self._lease = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def score_pair(self, prior: str, candidate: str) -> ScoreResult:
         torch = self.torch

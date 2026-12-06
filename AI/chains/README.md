@@ -224,6 +224,85 @@ What lives inside the transformer is the residual stream. The
 reference memory's job is to decide what goes into that stream's
 prompt — same job, one layer earlier, and it survives quantization.
 
+## The GPU is leased, not just hoped for
+
+The card is 6 GB. Everything Sammonic does on it is a large fraction:
+
+| job | VRAM |
+|---|---|
+| G server (Q4_K_M) | 2.77 GB + 0.47 GB KV at ctx 4096 |
+| D server (bf16) | 0.80 GB |
+| G training (QLoRA) | 2.78 GB |
+| D training (bf16) | 4.04 GB at seq 2048 |
+
+Two at once does not fit. Not "is slow" — **does not fit**. The pairs
+add to 6.8, 7.3 and 8.8 GB against ~5.9 GB usable.
+
+`AI/gpu_lock.py` takes a **cross-process lease** on the card before any
+of that happens:
+
+```powershell
+python AI/gpu_lock.py          # who holds it, what is on the card
+python AI/gpu_lock.py --wait   # block until it is free
+```
+
+Every GPU-touching entry point claims it: `serve.py` (and therefore
+`run_script.py`), `train_qlora.py`, `discriminator/train.py`,
+`model/inference.py`, the in-process Torch scorer, and the sidecar's
+`/train`, `/generate` and `/script` routes.
+
+**The lock is an OS file lock, not a sentinel file.** The kernel
+releases it when the holder dies, so a crashed run cannot leave the
+card locked until somebody deletes a file by hand. Measured: a
+SIGKILLed holder releases the lease immediately.
+
+**The check is free memory, not "is someone else using it".** Each
+operation declares what it needs (`NEED_SERVERS_MB`, `NEED_D_FULL_MB`,
+…) and the preflight asks `free >= need`. An earlier version summed
+per-process usage, which was wrong in both directions: Windows reports
+per-process VRAM as `N/A`, so a game holding 3 GB looked like 0 MB and
+the check passed right before the OOM; and an idle DaVinci Resolve
+holds ~800 MB permanently, so a blanket threshold would refuse every job
+and train the person to always pass `--force-gpu`.
+
+**The sidecar's own lock was the wrong kind.** It was a
+`threading.Lock`, which serializes jobs inside one sidecar process and
+cannot see a `llama-server` from a terminal, a trainer run directly, or
+a second copy of the sidecar. It passed every in-process test and
+still let two jobs collide. The file lock is now the real one.
+
+When the card is busy, the message names the holder:
+
+```
+the GPU lease is held by a_terminal_job (pid 19744, since 12:47:04).
+Wait for it to finish, or raise the timeout if you expected it to be short.
+```
+
+`--force-gpu` skips the free-memory check for a deliberate test. It is
+opt-in and never the default.
+
+### The Windows byte-offset trap
+
+`msvcrt.locking` locks a byte range starting at the **raw OS file
+position**, and Python's buffered `seek()` does *not* move that
+position:
+
+```python
+fh = open(path, 'a+b')
+fh.seek(0)                          # python pos = 0
+fh.read(1); fh.seek(0)              # python pos = 0
+os.lseek(fh.fileno(), 0, SEEK_CUR)  # RAW OS pos = 10  <-- !
+```
+
+So the lock was taken at byte 10 — and because the file grew on every
+write, **each process locked a different byte**. The first two-process
+test passed (both saw the same file size) and then the lock silently
+stopped working. The fix is a raw `os.open` descriptor with an
+explicit `os.lseek(fd, 0, SEEK_SET)`, and a one-byte lock file so byte
+0 is the only possible range. `selftest_chains.py` covers this with
+real subprocesses, because a lock tested only in-process is exactly the
+kind of lock that does not work.
+
 ## The two servers
 
 G and D are different architectures and llama.cpp exposes different

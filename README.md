@@ -97,6 +97,31 @@ Both trainers have a `--dry-run` that verifies config, dataset, the gate, and
 paths without loading weights, so a broken config is caught before an hour of
 GPU time is spent.
 
+### 9. GPU lease (`AI/gpu_lock.py`)
+The card is 6 GB and every Sammonic job needs 2.8–4.5 GB of it, so **two at
+once does not fit**. `AI/gpu_lock.py` takes a cross-process lease before any
+GPU work begins — an OS file lock, so a crashed run cannot leave the card
+locked until someone deletes a file by hand.
+
+```powershell
+python AI/gpu_lock.py          # who holds the card, what is on it
+python AI/gpu_lock.py --wait   # block until it is free
+```
+
+Every GPU entry point claims it: the servers, both trainers, the inference
+harness, the in-process scorer, and the sidecar's `/train`, `/generate` and
+`/script` routes. When the card is busy the refusal names the holder:
+
+```
+the GPU lease is held by a_terminal_job (pid 19744, since 12:47:04).
+```
+
+The check is *free memory* (`free >= what this job needs`), not "is someone
+else using it" — Windows reports per-process VRAM as `N/A`, and an idle
+DaVinci Resolve holds ~800 MB permanently, so both a per-process sum and a
+blanket threshold are wrong. `--force-gpu` skips the check for a deliberate
+test; it is opt-in and never the default.
+
 ## Layout
 
 ```

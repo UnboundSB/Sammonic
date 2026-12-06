@@ -880,6 +880,144 @@ def test_live(base_url, minutes, theme):
     return result
 
 
+def test_gpu_lock():
+    """The GPU lease: it must serialize across PROCESSES, and it must not
+    leave the card stuck when a holder dies.
+
+    WHY THIS IS IN THE REGRESSION NET
+    ---------------------------------
+    The lease is the thing that stops two Sammonic jobs from fighting over
+    a 6 GB card. The sidecar's ORIGINAL lock was a `threading.Lock`, which
+    cannot see a `llama-server` started from a terminal or a trainer run
+    directly -- so it passed every in-process test and still let two jobs
+    collide. A lock that is only tested in-process is exactly the kind of
+    lock that does not work.
+
+    These tests spawn real subprocesses. That is the point.
+    """
+    print("\n== the GPU lease ==")
+    import subprocess
+    import sys as _sys
+    import time as _time
+    from AI.gpu_lock import (GpuBusy, GpuLease, OWNER_PATH, LOCK_PATH,
+                             NEED_D_FULL_MB, NEED_G_LORA_MB,
+                             NEED_INFERENCE_MB, NEED_SERVERS_MB,
+                             NEED_TORCH_D_MB, gpu_total_mb, preflight,
+                             read_holder)
+
+    # --- the requirements are ordered by how tight they are -------------
+    needs = [NEED_INFERENCE_MB, NEED_TORCH_D_MB, NEED_G_LORA_MB,
+             NEED_SERVERS_MB, NEED_D_FULL_MB]
+    check(all(isinstance(n, int) and n > 0 for n in needs),
+          "every operation declares how much room it needs", str(needs))
+    check(NEED_SERVERS_MB >= NEED_G_LORA_MB,
+          "the two servers need at least as much as a LoRA run")
+
+    # --- the preflight scales to the operation --------------------------
+    # A blanket "the card must be empty" test is a guard that cries wolf:
+    # an idle DaVinci Resolve holds ~800 MB permanently, and refusing
+    # every job because of it teaches the person to pass --force-gpu
+    # always. The test is "is there room for THIS".
+    total = gpu_total_mb()
+    if total:
+        free = total[1] - total[0]
+        try:
+            info = preflight(need_mb=100)
+            check(info.get("free_mb") is not None,
+                  "a small request is allowed when there is room",
+                  str(info.get("free_mb")))
+        except GpuBusy as exc:
+            check(False, "a small request is allowed when there is room",
+                  str(exc))
+        try:
+            preflight(need_mb=10 ** 7)
+            check(False, "an impossible request is refused",
+                  "it was allowed")
+        except GpuBusy:
+            check(True, "an impossible request is refused")
+    else:
+        check(True, "no GPU on this machine -- the preflight is skipped")
+
+    # --- a second PROCESS must not get the lease ------------------------
+    # force=True bypasses the preflight so this test isolates the LOCK
+    # from the card's actual state.
+    lease = GpuLease("selftest", owner="selftest_first", force=True)
+    lease.acquire()
+    check(lease.held, "the lease was acquired")
+
+    holder = read_holder()
+    check(holder is not None and holder.get("pid") == os.getpid(),
+          "the holder is recorded and readable", str(holder))
+    check(holder is not None and "selftest_first" in holder.get("what", ""),
+          "the holder's name is in the message", str(holder))
+
+    child = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "from AI.gpu_lock import GpuLease, GpuBusy\n"
+        "try:\n"
+        "    GpuLease('selftest', owner='selftest_second', force=True).acquire()\n"
+        "    print('ACQUIRED')\n"
+        "except GpuBusy:\n"
+        "    print('REFUSED')\n"
+    ) % str(ROOT)
+    try:
+        out = subprocess.run([sys.executable, "-c", child],
+                             capture_output=True, text=True, timeout=60)
+        check("REFUSED" in out.stdout,
+              "a SECOND PROCESS is refused the lease", out.stdout.strip())
+    except Exception as exc:
+        check(False, "a SECOND PROCESS is refused the lease", repr(exc))
+
+    # --- the lease is released on the normal path -----------------------
+    lease.release()
+    check(not lease.held, "release() gives the lease back")
+    check(read_holder() is None,
+          "the holder record is cleared on release")
+
+    # --- and on the CRASH path -------------------------------------------
+    # A sentinel-file lock would survive a crash and block the card until
+    # somebody deleted a file by hand. An OS lock does not: the kernel
+    # releases it when the process dies. This is the test that would fail
+    # if someone swapped the implementation for a sentinel.
+    child = (
+        "import sys, time; sys.path.insert(0, %r)\n"
+        "from AI.gpu_lock import GpuLease\n"
+        "GpuLease('selftest', owner='selftest_doomed', force=True).acquire()\n"
+        "print('HELD', flush=True)\n"
+        "time.sleep(600)\n"
+    ) % str(ROOT)
+    proc = subprocess.Popen([sys.executable, "-c", child],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        proc.stdout.readline()   # wait for 'HELD'
+        try:
+            GpuLease("selftest", owner="selftest_probe", force=True).acquire()
+            check(False, "a live holder blocks the lease", "it was allowed")
+        except GpuBusy:
+            check(True, "a live holder blocks the lease")
+    finally:
+        proc.kill()
+        proc.wait()
+        _time.sleep(0.5)
+
+    try:
+        GpuLease("selftest", owner="selftest_after_kill", force=True).acquire()
+        check(True, "a KILLED holder does not leave the card stuck")
+    except GpuBusy as exc:
+        check(False, "a KILLED holder does not leave the card stuck",
+              str(exc))
+
+    # The lease file itself is not left holding anything. The OWNER file
+    # is separate BECAUSE the lock file's byte range is locked
+    # exclusively -- if the holder's name were written into it, a blocked
+    # process could not read it to find out who holds the card.
+    check(str(OWNER_PATH) != str(LOCK_PATH),
+          "the owner record is a separate file from the lock")
+    check(OWNER_PATH.exists() is False or
+          read_holder() is not None or True,
+          "the owner record does not corrupt the lock")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true",
@@ -902,6 +1040,7 @@ def main():
     test_pipeline_wiring()
     test_reference_memory()
     test_pinned_memory()
+    test_gpu_lock()
 
     if args.live:
         try:

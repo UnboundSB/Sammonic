@@ -58,6 +58,11 @@ AI/logs/
 AI/training/events.jsonl
 AI/discriminator/events.jsonl
 
+# ---- GPU lease (runtime state, lives in TEMP but may be redirected here) ----
+sammonic-gpu.lock
+sammonic-gpu.lock.owner
+*.lock.owner
+
 # ---- OS / editor ----
 .DS_Store
 Thumbs.db

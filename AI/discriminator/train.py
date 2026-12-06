@@ -93,6 +93,12 @@ sys.path.insert(0, str(ROOT))
 
 from AI.datapipeline.build_dataset import split_sections  # noqa: E402
 
+# The cross-process GPU lease. A bf16 ModernBERT-large fine-tune needs
+# 4.04 GB of a 6 GB card and holds it for hours. Without a lease, two
+# trainers -- or a trainer and a generator server -- collide silently.
+# See AI/gpu_lock.py.
+from AI.gpu_lock import GpuBusy, GpuLease, NEED_D_FULL_MB  # noqa: E402
+
 DEFAULT_CONFIG = ROOT / "AI" / "discriminator" / "config.yaml"
 
 
@@ -549,6 +555,36 @@ def train(args):
             "A discriminator trained on a handful of pairs learns to "
             "memorize them, not to score.")
 
+    # ---- CLAIM THE CARD ----------------------------------------------
+    # A bf16 ModernBERT-large fine-tune needs 4.04 GB of a 6 GB card at
+    # seq 2048 and holds it for the whole run. Two of those do not fit,
+    # and neither does one plus a generator server.
+    #
+    # The lease is taken BEFORE the weights load, so the answer arrives in
+    # a second rather than after a multi-minute model load that then OOMs.
+    lease = GpuLease("train", owner="discriminator_train",
+                     force=bool(getattr(args, "force_gpu", False)),
+                     timeout=float(getattr(args, "lock_timeout", 0.0)),
+                     need_mb=NEED_D_FULL_MB)
+    try:
+        lease.acquire()
+    except GpuBusy as exc:
+        raise TrainingError(f"cannot start training: {exc}") from exc
+    note(f"GPU lease acquired ({lease.owner})")
+    try:
+        return _train_impl(args, cfg, train_path, val_path, ds_dir,
+                           train_rows, val_rows)
+    finally:
+        # Every exit path -- success, failure, Ctrl-C -- gives the card
+        # back. A lease that leaks on the error path blocks every later
+        # run until somebody notices and deletes a file.
+        lease.release()
+        note("GPU lease released")
+
+
+def _train_impl(args, cfg, train_path, val_path, ds_dir,
+                train_rows, val_rows):
+    """The part that needs the GPU. Called with the card already claimed."""
     try:
         import torch
         from transformers import (AutoModelForSequenceClassification,
@@ -1018,6 +1054,11 @@ def main(argv=None):
     p.add_argument("--config", default=str(DEFAULT_CONFIG))
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--resume", default=None)
+    p.add_argument("--force-gpu", action="store_true",
+                   help="take the card even if something else is using it "
+                        "(the lease still serializes Sammonic jobs)")
+    p.add_argument("--lock-timeout", type=float, default=0.0,
+                   help="seconds to wait for the GPU lease (0 = fail now)")
 
     args = ap.parse_args(argv)
     try:

@@ -43,6 +43,11 @@ sys.path.insert(0, str(ROOT))
 # the dry run can use it to audit the dataset before any heavy import.
 from AI.datapipeline.build_dataset import SYSTEM_PROMPT, lint_paragraphs  # noqa: E402
 
+# The cross-process GPU lease. A training run holds 2.78 GB of a 6 GB card
+# for hours; without a lease, two runs (or a run and a server) collide and
+# the loser OOMs with no explanation. See AI/gpu_lock.py.
+from AI.gpu_lock import GpuBusy, GpuLease, NEED_G_LORA_MB  # noqa: E402
+
 DEFAULT_CONFIG = ROOT / "AI" / "training" / "config.yaml"
 
 
@@ -80,6 +85,9 @@ def load_config(path):
     missing = [k for k in required if k not in cfg]
     if missing:
         raise TrainingError(f"config is missing required keys: {', '.join(missing)}")
+    # The resolved path travels with the config so that the run metadata can
+    # name the config that produced it, even after the caller has moved on.
+    cfg["_config_path"] = str(path)
     return cfg
 
 
@@ -312,9 +320,14 @@ def dry_run(config_path):
 
 
 # ------------------------------------------------------------------ training
-def train(config_path, resume=None):
-    """The real run. Every heavy import lives here, so --dry-run stays usable
-    on a machine without a working training stack."""
+def train(config_path, resume=None, force_gpu=False, lock_timeout=0.0):
+    """The real run: validate, claim the card, train, release the card.
+
+    The card is claimed in THIS function and released in a `finally`, so
+    every path out -- success, failure, Ctrl-C -- gives the card back. A
+    lease that leaks on the error path is worse than no lease at all: it
+    blocks every later run until somebody notices and deletes a file.
+    """
     cfg = load_config(config_path)
     train_path, val_path, ds_dir = dataset_paths(cfg)
 
@@ -333,6 +346,36 @@ def train(config_path, resume=None):
     note(f"dataset accepted: {len(train_rows)} train, {len(val_rows)} val, "
          f"{count_source_scripts(ds_dir)} source scripts")
 
+    # ---- CLAIM THE CARD ----------------------------------------------
+    # A QLoRA run takes 2.78 GB of a 6 GB card and holds it for the whole
+    # run -- hours. If something else is using the card, the failure does
+    # not come cleanly: it is an OOM partway through, or a run so slow that
+    # it looks hung.
+    #
+    # The lease is taken BEFORE the weights are loaded, so the check is
+    # cheap and the answer arrives in a second rather than after a
+    # three-minute model load. See AI/gpu_lock.py.
+    lease = GpuLease("train", owner="train_qlora",
+                     force=force_gpu, timeout=lock_timeout,
+                     need_mb=NEED_G_LORA_MB)
+    try:
+        lease.acquire()
+    except GpuBusy as exc:
+        raise TrainingError(f"cannot start training: {exc}") from exc
+    note(f"GPU lease acquired ({lease.owner})")
+    try:
+        return _train_impl(cfg, train_path, val_path, ds_dir, resume)
+    finally:
+        # Every exit path releases the card. See the docstring.
+        lease.release()
+        note("GPU lease released")
+
+
+def _train_impl(cfg, train_path, val_path, ds_dir, resume):
+    """The part that needs the GPU. Called with the card already claimed."""
+    config_path = resolve(cfg, "_config_path", DEFAULT_CONFIG)
+    model_id = cfg.get("base_model")
+
     # ---- imports the dry run does not need ---------------------------
     try:
         import torch
@@ -348,6 +391,7 @@ def train(config_path, resume=None):
 
     model_id = cfg.get("base_model")
     attn_impl = "sdpa" if torch.cuda.is_available() else "eager"
+    config_path = cfg.get("_config_path", DEFAULT_CONFIG)
 
     note(f"loading {model_id} (4-bit NF4, attn={attn_impl})")
     bnb = BitsAndBytesConfig(
@@ -573,13 +617,20 @@ def main(argv=None):
                          "without loading weights or touching the GPU")
     ap.add_argument("--resume", default=None,
                     help="adapter directory (or checkpoint) to resume from")
+    ap.add_argument("--force-gpu", action="store_true",
+                    help="take the card even if something else is using it "
+                         "(the lease still serializes Sammonic jobs)")
+    ap.add_argument("--lock-timeout", type=float, default=0.0,
+                    help="seconds to wait for the GPU lease (0 = fail now)")
     args = ap.parse_args(argv)
 
     try:
         if args.dry_run:
             note(f"root: {ROOT}")
             return dry_run(args.config)
-        return train(args.config, args.resume)
+        return train(args.config, args.resume,
+                     force_gpu=args.force_gpu,
+                     lock_timeout=args.lock_timeout)
     except TrainingError as exc:
         print(f"\nTRAINING REFUSED: {exc}", file=sys.stderr, flush=True)
         return 2

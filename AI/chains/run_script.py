@@ -253,6 +253,11 @@ def main(argv=None):
     ap.add_argument("--no-compress", action="store_true",
                     help="skip the memory compression pass")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force-gpu", action="store_true",
+                    help="take the card even if something else is using it "
+                         "(the lease still serializes Sammonic jobs)")
+    ap.add_argument("--lock-timeout", type=float, default=0.0,
+                    help="seconds to wait for the GPU lease (0 = fail now)")
     args = ap.parse_args(argv)
 
     out_path = Path(args.out)
@@ -295,6 +300,8 @@ def main(argv=None):
         discriminator_ctx=args.d_ctx,
         d_gpu_layers=0 if args.d_on_cpu else 99,
         exe=exe,
+        force_gpu=args.force_gpu,
+        lock_timeout=args.lock_timeout,
     )
 
     try:

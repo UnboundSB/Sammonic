@@ -74,6 +74,12 @@ from AI.datapipeline.build_dataset import (  # noqa: E402
 )
 from AI.piecetable_client import PieceTableUnavailable, Sessions  # noqa: E402
 
+# The cross-process GPU lease. The sidecar's own threading.Lock cannot see
+# a llama-server or a trainer started from a terminal, so on a 6 GB card
+# that is the difference between a clean 409 and an OOM in the middle of
+# somebody's work.
+from AI.gpu_lock import GpuBusy, GpuLease, read_holder  # noqa: E402
+
 SESSIONS = Sessions()
 
 # ------------------------------------------------------------------ jobs
@@ -87,7 +93,25 @@ SESSIONS = Sessions()
 GPU_KINDS = {"train", "generate", "script"}
 
 class GPU:
-    """Serializes GPU work across the process.
+    """Serializes GPU work -- ACROSS PROCESSES, not just inside this one.
+
+    THIS WAS A `threading.Lock`, WHICH WAS THE WRONG KIND OF LOCK.
+
+    A threading.Lock serializes jobs inside THIS process. It cannot see a
+    `llama-server` started from a terminal, a `train_qlora.py` run
+    directly, a `run_script.py` run directly, or a second copy of the
+    sidecar. Every one of those could hold 2.8 GB of a 6 GB card while the
+    sidecar believed it owned the GPU, and the result is an OOM in the
+    middle of somebody's work.
+
+    It is now backed by AI/gpu_lock.py, which takes an OS file lock. The
+    kernel releases that when the holder dies, so a crashed run cannot
+    leave the card locked until someone deletes a file by hand.
+
+    The in-process threading.Lock is KEPT, and acquired first. It is the
+    cheap check that catches two sidecar jobs racing each other before
+    they both go for the file; the file lock is the one that catches
+    everything else.
 
     acquire() is non-blocking on purpose: a second GPU request must fail
     immediately with a 409 that names the job holding the card, not sit in a
@@ -98,23 +122,62 @@ class GPU:
         self._lock = threading.Lock()
         self._owner = None
         self._owner_lock = threading.Lock()
+        self._lease = None
+        self._busy_reason = None
+        self._busy_holder = None
 
     def acquire(self, job_id):
         if not self._lock.acquire(blocking=False):
+            self._busy_reason = ("another job in this sidecar is already "
+                                 "using the GPU")
+            return False
+        lease = None
+        try:
+            lease = GpuLease("sidecar", owner=f"sidecar:{job_id}")
+            lease.acquire(timeout=0.0)
+        except GpuBusy as exc:
+            # Release the in-process lock too, or this object leaks a
+            # thread lock forever and every later job fails.
+            try:
+                self._lock.release()
+            except RuntimeError:
+                pass
+            self._busy_reason = str(exc)
+            self._busy_holder = exc.holder
             return False
         with self._owner_lock:
             self._owner = job_id
+            self._lease = lease
         return True
 
     def occupied_by(self):
         with self._owner_lock:
-            return self._owner
+            if self._owner is not None:
+                return self._owner
+        # Nobody in this process holds it -- but somebody else might.
+        holder = read_holder()
+        return holder["what"] if holder else None
+
+    def busy_reason(self):
+        """Why the last acquire failed, in words a person can act on."""
+        return self._busy_reason
 
     def release(self, job_id):
         with self._owner_lock:
-            if self._owner == job_id:
-                self._owner = None
-        self._lock.release()
+            if self._owner != job_id:
+                return
+            self._owner = None
+            lease = self._lease
+            self._lease = None
+        if lease is not None:
+            try:
+                lease.release()
+            except Exception:
+                pass
+        try:
+            self._lock.release()
+        except RuntimeError:
+            pass
 
 gpu = GPU()
 
@@ -343,7 +406,15 @@ def _start_job(kind, argv, cwd, meta, needs_gpu):
     if needs_gpu:
         if not gpu.acquire(job.id):
             owner = gpu.occupied_by()
-            raise Busy(f"GPU busy with {owner}", owner)
+            # The reason is the useful part. "GPU busy" tells the caller
+            # nothing; "held by train_qlora (pid 1234, since 14:02:11)" or
+            # "the card is in use by something else, 3200 MB resident"
+            # tells them exactly what to do about it.
+            reason = gpu.busy_reason()
+            msg = f"GPU busy with {owner}"
+            if reason:
+                msg = reason
+            raise Busy(msg, owner)
     with JOBS_LOCK:
         JOBS[job.id] = job
     if not job.start():
