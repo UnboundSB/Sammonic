@@ -140,7 +140,8 @@ RUN cd /src/llama.cpp && \
     && mkdir -p /out \
     && cp build/bin/llama-server /out/ \
     && cp build/bin/llama-quantize /out/ \
-    && cp build/bin/*.so /out/ 2>/dev/null || true
+    && cp -a build/bin/*.so* /out/ \
+    && ls -la /out/
 
 # --------------------------------------------------------------- runtime
 FROM ${RUNTIME_BASE} AS runtime
@@ -232,8 +233,68 @@ RUN python --version && pip --version
 
 # --- llama.cpp ---------------------------------------------------------
 COPY --from=llamacpp-builder /out/ /opt/llamacpp/
-RUN chmod +x /opt/llamacpp/llama-server /opt/llamacpp/llama-quantize \
-    && ldconfig
+
+# THE LOADER HAS TO BE TOLD WHERE THE LIBRARIES ARE
+# ---------------------------------------------------
+# There were TWO bugs here, and both of them produced a pod that died at
+# start with a message about shared libraries:
+#
+#   1. THE SYMLINKS WERE NOT COPIED.
+#      The builder used `cp build/bin/*.so`, which matches
+#      `libllama-common.so` and NOT the versioned symlink
+#      `libllama-common.so.1` beside it. CMake gives the library a SONAME
+#      of `libllama-common.so.1`, so that is the name the binary asks
+#      the loader for -- and the name the image did not have.
+#      The copy is now `*.so*`, with `-a` so the symlinks stay symlinks.
+#
+#   2. THE DIRECTORY WAS NOT ON THE SEARCH PATH.
+#      Even with every file present, `ldd` said:
+#
+#          libllama-server-impl.so => not found
+#
+#      because `/opt/llamacpp` is not one of the loader's default
+#      directories, and the binary carries no RPATH/RUNPATH. A bare
+#      `ldconfig` does not help either -- it only indexes directories
+#      listed in /etc/ld.so.conf and /etc/ld.so.conf.d/.
+#
+# So the directory is added to ld.so.conf.d and the cache is rebuilt.
+#
+# WHY NOT `ENV LD_LIBRARY_PATH`
+# -----------------------------
+# Because the NVIDIA container runtime sets LD_LIBRARY_PATH when it
+# starts a GPU container, to point at the injected driver libraries. An
+# ENV in the Dockerfile would OVERWRITE that, and the CUDA driver would
+# stop being found -- a GPU-flavour bug that only appears on a real GPU
+# node, which is the worst place to find one. ld.so.conf.d ADDS a
+# directory and leaves the runtime's environment alone.
+RUN set -eux; \
+    chmod +x /opt/llamacpp/llama-server /opt/llamacpp/llama-quantize; \
+    echo "/opt/llamacpp" > /etc/ld.so.conf.d/llamacpp.conf; \
+    ldconfig
+
+# THE BINARY MUST ACTUALLY RUN
+# ----------------------------
+# This check makes the class of bug impossible to ship: if ANY of the
+# binaries' shared libraries is unresolvable in the RUNTIME image, the
+# BUILD fails -- at the build, not at a pod's first request.
+#
+# The check runs in the runtime stage, not the builder, because that is
+# the image that has to work -- and because the two have different
+# libraries (the GPU flavour needs libcudart from the CUDA runtime base).
+#
+# `ldd` on a missing library prints "not found" and STILL exits 0, so the
+# exit code is not the signal here -- the OUTPUT is. That is the whole
+# reason this check is a grep rather than a plain command.
+RUN set -eux; \
+    for bin in /opt/llamacpp/llama-server /opt/llamacpp/llama-quantize; do \
+        if ldd "$bin" 2>&1 | grep -q "not found"; then \
+            echo "FATAL: $bin has unresolvable shared libraries:" >&2; \
+            ldd "$bin" >&2; \
+            exit 1; \
+        fi; \
+        echo "$bin: all libraries resolve"; \
+    done; \
+    /opt/llamacpp/llama-server --version 2>&1 | head -3 || true
 
 # --- the app -----------------------------------------------------------
 WORKDIR /app

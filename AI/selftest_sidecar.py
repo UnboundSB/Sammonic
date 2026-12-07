@@ -7,15 +7,49 @@
 Exercises every route, including the failure paths that matter: bad JSON,
 unknown job, GPU contention, and a job that must not start.
 Not a unit-test substitute: it checks the wiring end to end over real HTTP.
+
+THE /script HAPPY PATH
+======================
+The live /script run is OPT-IN, because it needs the models and it takes
+minutes on a CPU:
+
+    SAMMONIC_TEST_SCRIPT=1 python AI/selftest_sidecar.py
+
+It is opt-in rather than skipped because of a specific bug this suite
+missed. The /script route used to be tested ONLY on its error path -- the
+400 for a negative duration. The happy path had never been driven. And
+the happy path DEADLOCKED: the sidecar took the GPU lease and then
+spawned the worker, and the worker took the lease AGAIN, blocking forever
+against its own parent's lock.
+
+The symptom was a job that sat at 0% CPU with /proc/<pid>/wchan reading
+`locks_lock_inode_wait`, and nothing anywhere saying "lock". It reads
+like a hang in the pipeline, and the pipeline is the last place anybody
+looks.
+
+A route that has only ever been tested on its error path is not tested.
 """
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
-BASE = f"http://{__import__('os').environ.get('SAMMONIC_HOST','127.0.0.1')}:" \
-       f"{__import__('os').environ.get('SAMMONIC_PORT','8765')}"
+BASE = f"http://{os.environ.get('SAMMONIC_HOST','127.0.0.1')}:" \
+       f"{os.environ.get('SAMMONIC_PORT','8765')}"
+
+# The live /script run. Off by default: it needs the models, and it takes
+# minutes on a CPU.
+LIVE_SCRIPT = os.environ.get("SAMMONIC_TEST_SCRIPT") == "1"
+SCRIPT_MINUTES = float(os.environ.get("SAMMONIC_TEST_SCRIPT_MINUTES", "1"))
+# How long to wait for the job to reach a terminal state.
+#
+# The deadline is not arbitrary: the deadlock produced a job that NEVER
+# reached a terminal state, so a generous deadline still catches it (it
+# just catches it later). The assertion is that the job TERMINATES -- an
+# error is a failure, and so is still running when the deadline passes.
+SCRIPT_DEADLINE_S = float(os.environ.get("SAMMONIC_TEST_SCRIPT_TIMEOUT", "900"))
 
 GOOD = ("This is the first paragraph of a completely ordinary script, written "
         "long enough to satisfy the linter and to describe a calm induction. "
@@ -45,9 +79,17 @@ def call(method, path, body=None, expect=200):
     return status, payload
 
 
-def check(label, cond):
-    print(f"{'ok ' if cond else 'FAIL'} {label}")
-    if not cond:
+def check(label, cond, detail=None):
+    """Check a condition. `detail` is printed when it FAILS, because a
+    bare "FAIL the script job reached a terminal state" tells you
+    nothing about WHY -- and the whole point of these checks is that
+    they are read by a person deciding what to fix."""
+    ok = bool(cond)
+    line = f"{'ok ' if ok else 'FAIL'} {label}"
+    if not ok and detail:
+        line += f"  [{detail}]"
+    print(line)
+    if not ok:
         failed.append(label)
 
 
@@ -124,6 +166,61 @@ check("jobs lists the finished job", any(j["id"] == job_id for j in body["jobs"]
 # --- generate without the script must fail fast, not start a job ----
 call("POST", "/generate", {"script": "definitely_not_here.txt"}, expect=400)
 call("POST", "/generate", {"script": "script.txt", "reference": "definitely_not_here.wav"}, expect=400)
+
+# --- /script: the validation path is ALWAYS checked --------------------
+# A negative duration must be refused BEFORE any GPU work starts, so
+# this is safe to run anywhere -- no models, no lease, no minutes.
+call("POST", "/script", {"theme": "a lighthouse", "minutes": -5}, expect=400)
+call("POST", "/script", {"theme": "a lighthouse", "minutes": "not a number"}, expect=400)
+
+# --- /script: the HAPPY path, opt-in ----------------------------------
+# This is the test that would have caught the GPU-lease deadlock. It is
+# opt-in because it needs the models and takes minutes on a CPU, but it
+# is HERE, and it is a real test rather than a TODO: the job must reach
+# a TERMINAL state.
+if LIVE_SCRIPT:
+    print(f"\n-- live /script ({SCRIPT_MINUTES} minute(s)) --")
+    st, body = call("POST", "/script",
+                    {"theme": "a lighthouse at dusk, with a slow sea",
+                     "minutes": SCRIPT_MINUTES}, expect=202)
+    script_job = body.get("job")
+    check("script returned a job id", bool(script_job))
+
+    if script_job:
+        sbody = {}
+        deadline = time.time() + SCRIPT_DEADLINE_S
+        while time.time() < deadline:
+            with urllib.request.urlopen(BASE + f"/status/{script_job}",
+                                        timeout=15) as r:
+                sbody = json.loads(r.read().decode())
+            if sbody["state"] in ("done", "error", "cancelled"):
+                break
+            time.sleep(2.0)
+
+        # THE ASSERTION THAT MATTERS
+        # --------------------------
+        # The job must TERMINATE. The deadlock produced a job that stayed
+        # "running" forever at 0% CPU, so "still running at the deadline"
+        # is the signature of the bug coming back.
+        check("the script job reached a terminal state (no deadlock)",
+              sbody.get("state") in ("done", "error", "cancelled"),
+              f"state={sbody.get('state')} elapsed={sbody.get('elapsed_s')}")
+
+        if sbody.get("state") == "done":
+            check("script job produced a result payload", bool(sbody.get("result")))
+            print("    result:", json.dumps(sbody.get("result"))[:300])
+        else:
+            print("    script job error:", sbody.get("error"))
+            print("    log tail:\n", "\n".join(sbody.get("log_tail", [])[-15:]))
+            check("script job succeeded", False)
+
+        # And the lease must be free afterwards, or every later job is
+        # answered 409 forever.
+        st, jb = call("GET", "/jobs")
+        check("GPU released after the script job", not jb.get("gpu_busy_with"))
+else:
+    print("skip  the live /script run "
+          "(set SAMMONIC_TEST_SCRIPT=1 to include it)")
 
 # --- train: job lifecycle, including a job that must refuse -------------
 # The trainer exists now, so /train returns 202 and the child runs until it

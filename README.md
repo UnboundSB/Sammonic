@@ -141,8 +141,17 @@ Splitting G, D and TTS into separate pods looks cleaner and does not work:
 Kubernetes does not know that G and TTS cannot be resident at once, so you
 get an OOM in whichever container lost the race.
 
+It is **deployed**, not just written: a real kind cluster runs it, three pods
+Running and Ready, serving on `http://localhost:8765` and `http://localhost:8080`.
+
+```bash
+bash docker/deploy.sh          # cluster + images + apply + check
+```
+
 See `docker/README.md` for the full runbook, the four Windows assumptions that
-had to be fixed, and what was verified under real Linux.
+had to be fixed, and the six bugs only a Linux build could find — including a
+GPU-lease deadlock in the sidecar that hung every pipeline job at 0% CPU, and
+an image whose `llama-server` could not load its own shared libraries.
 
 ## Layout
 

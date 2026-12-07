@@ -227,6 +227,26 @@ class Job:
         self.state = "running"
         try:
             creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # THE CHILD MUST NOT TAKE THE GPU LEASE AGAIN
+            # ------------------------------------------------
+            # This process already holds the lease (see GPU.acquire), and
+            # the child is the one that actually touches the card. An OS
+            # file lock is held per open-file-description, so the child's
+            # own attempt would block against THIS process's lock --
+            # forever.
+            #
+            # The symptom is a job that sits at 0% CPU with
+            # /proc/<pid>/wchan reading `locks_lock_inode_wait`, and
+            # nothing in the logs saying "lock". It looks like a hang in
+            # the pipeline, not a deadlock in the lease.
+            #
+            # So the child is told, through the environment, that the
+            # lease is already held. It still runs the free-memory
+            # preflight; it just does not re-lock. See
+            # INHERITED_LEASE in AI/gpu_lock.py.
+            child_env = os.environ.copy()
+            if self.kind in GPU_KINDS:
+                child_env["SAMMONIC_GPU_LEASE_HELD"] = "1"
             self._proc = subprocess.Popen(
                 self.argv,
                 cwd=str(self.cwd),
@@ -237,6 +257,7 @@ class Job:
                 errors="replace",
                 bufsize=1,
                 creationflags=creation,
+                env=child_env,
             )
         except OSError as exc:
             self.state = "error"

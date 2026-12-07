@@ -94,8 +94,41 @@
 # and then the lock silently stopped working: a second process was ALLOWED
 # to take the lease while the first held it.
 #
-# The fix is a raw `os.open` descriptor with an explicit `os.lseek(fd, 0,
-# SEEK_SET)`, and a ONE-BYTE lock file so byte 0 is the only possible range.
+# THE FIX IS A RAW `os.open` DESCRIPTOR WITH AN EXPLICIT `os.lseek(fd, 0,
+# SEEK_SET)`, AND A ONE-BYTE LOCK FILE so byte 0 is the only possible range.
+#
+# THE PARENT-CHILD DEADLOCK (found by the container deployment)
+# ------------------------------------------------------------
+# The sidecar takes the lease and then SPAWNS the process that actually
+# touches the GPU. The child took the lease AGAIN -- and an OS file lock
+# is held per open-file-description, so the child's attempt blocked
+# against its OWN PARENT'S lock, forever.
+#
+# The symptom was a job at 0% CPU with /proc/<pid>/wchan reading
+# `locks_lock_inode_wait`, and nothing anywhere saying "lock". It reads
+# like a hang in the pipeline, and the pipeline is the last place anybody
+# looks. On the laptop it was invisible because the laptop's runs went
+# straight to run_script.py, which takes the lease exactly once.
+#
+# It shipped because the sidecar's /script HAPPY PATH had never been
+# driven -- only its 400-validation cases had been tested, and those
+# return before the GPU work starts. A route that has only ever been
+# tested on its error path is not tested.
+#
+# The fix: the parent sets SAMMONIC_GPU_LEASE_HELD=1 in the child's
+# environment. The child then runs the free-memory preflight (so it
+# still checks the card) but does NOT take the file lock, does not write
+# the owner metadata, and does not release anything on the way out. The
+# child is a WORKER, not a second coordinator.
+#
+# It is an environment variable rather than an inherited file descriptor
+# because msvcrt's byte-range locks are PER-PROCESS on Windows: a child
+# does not inherit them. Descriptor inheritance would work on Linux and
+# deadlock on Windows, which is the opposite of what this repo needs.
+#
+# There is a regression test for it in AI/chains/selftest_chains.py: a
+# parent that holds the lease and a child that tries to take it, both
+# with and without the hand-off. 234 checks, 0 failing.
 #
 # THE CHECK IS FREE MEMORY, NOT "IS SOMEONE ELSE USING IT"
 # ----------------------------------------------------------

@@ -78,16 +78,96 @@ fi
 section "the Kubernetes manifests"
 
 docker pull -q ghcr.io/yannh/kubeconform:latest >/dev/null 2>&1 || true
+
+# The manifests are a KUSTOMIZE TREE now, not a flat directory:
+#
+#   k8s/base/          the shape both deployments share
+#   k8s/overlays/*/    the deployments
+#   k8s/jobs/          the training Jobs
+#
+# So the check has two parts: the base and the jobs are plain YAML and
+# can be validated directly, and the overlays have to be RENDERED first.
+# kubeconform cannot validate a kustomization.yaml -- it is not a
+# Kubernetes API resource -- so pointing it at k8s/ would report
+# "could not find schema for Kustomization" and tell us nothing.
+#
+# kubectl is installed into this container for the rendering. It is a
+# few megabytes and it is the difference between validating what will
+# actually be applied and validating something adjacent to it.
+apk add --no-cache kubectl >/dev/null 2>&1 || true
+
+K8S_OK=1
+for overlay in local gpu hostpath; do
+    # ${REPO}, not ${HOST_REPO}. kubectl runs INSIDE this container, so
+    # it needs the path the repo is mounted at HERE. ${HOST_REPO} is the
+    # path on the DOCKER DAEMON's machine, and it is only for -v mounts.
+    #
+    # The render is PIPED into kubeconform on stdin rather than written
+    # to a file and mounted. A file would have to live on the DAEMON's
+    # filesystem to be mountable, and this container has no idea what
+    # that path is -- it only knows the path the repo is mounted at.
+    # Passing the YAML through stdin sidesteps the whole question.
+    #
+    # A file mount that silently resolves to an EMPTY directory is the
+    # worst version of this bug: kubeconform reports "0 resources found"
+    # and exits 0, so the check passes having validated nothing.
+    if kubectl kustomize "${REPO}/k8s/overlays/${overlay}" \
+            2>/tmp/kustomize.log \
+            | docker run --rm -i --entrypoint /kubeconform \
+                ghcr.io/yannh/kubeconform:latest \
+                -strict -summary -kubernetes-version 1.29.0 - \
+                >/tmp/kube-${overlay}.log 2>&1; then
+        ok "the ${overlay} overlay renders and passes the 1.29 API schema (strict)"
+        grep Summary /tmp/kube-${overlay}.log || true
+    else
+        bad "the ${overlay} overlay does not render or is invalid"
+        cat /tmp/kustomize.log
+        cat /tmp/kube-${overlay}.log
+        K8S_OK=0
+    fi
+done
+
+# The nodePort check, on the rendered hostpath overlay.
+if kubectl kustomize "${REPO}/k8s/overlays/hostpath" 2>/dev/null \
+        | grep -q "nodePort: 30880"; then
+    ok "the rendered overlay carries the fixed nodePorts"
+else
+    bad "the rendered overlay is MISSING the fixed nodePorts"
+fi
+
+# The base and the jobs, which are plain YAML.
 if docker run --rm --entrypoint /kubeconform \
         -v "${HOST_REPO}:/repo:ro" \
         ghcr.io/yannh/kubeconform:latest \
-        -strict -summary -kubernetes-version 1.29.0 /repo/k8s/ \
-        >/tmp/kube.log 2>&1; then
-    ok "all resources pass the 1.29 API schema (strict)"
-    grep Summary /tmp/kube.log || true
+        -strict -summary -kubernetes-version 1.29.0 \
+        /repo/k8s/base/api.yaml /repo/k8s/base/web.yaml \
+        /repo/k8s/base/pvc.yaml /repo/k8s/jobs/ \
+        >/tmp/kube2.log 2>&1; then
+    ok "the base and the jobs pass the 1.29 API schema (strict)"
+    grep Summary /tmp/kube2.log || true
 else
-    bad "a Kubernetes resource is invalid"
-    cat /tmp/kube.log
+    bad "the base or the jobs are invalid"
+    cat /tmp/kube2.log
+fi
+
+# THE NODEPORT TRAP
+# -----------------
+# The overlays turn the services into NodePorts with FIXED nodePorts,
+# because the kind cluster maps them to host ports. A kustomize
+# strategic merge on Service.spec.ports does NOT carry `nodePort`
+# through -- the rendered Service came out as `type: NodePort` with no
+# nodePort, so Kubernetes allocated a random one (31270) and the browser
+# could not connect to a cluster where every pod was Running and Ready.
+#
+# So the rendered overlay is checked for the nodePort, not just for
+# being valid. The check is on the RENDER, not on the source patch --
+# the source can be right and the render still wrong, and the render is
+# what Kubernetes gets.
+if kubectl kustomize "${REPO}/k8s/overlays/hostpath" 2>/dev/null \
+        | grep -q "nodePort: 30880"; then
+    ok "the rendered overlay carries the fixed nodePorts"
+else
+    bad "the rendered overlay is MISSING the fixed nodePorts"
 fi
 
 # ---------------------------------------------------------------- 3. compose
@@ -108,6 +188,53 @@ if docker compose -f "${REPO}/docker-compose.yml" config 2>/dev/null \
     ok "the compose file reserves the GPU"
 else
     bad "the compose file does NOT reserve the GPU"
+fi
+
+# ------------------------------------------------------- 3b. the built image
+section "the built image (if it is here)"
+
+# THE IMAGE HAS TO BE RUNNABLE, NOT JUST PRESENT
+# ---------------------------------------------
+# A broken image that cannot load its own shared libraries is invisible
+# until a pod starts:
+#
+#   llama-server: error while loading shared libraries:
+#   libllama-common.so.1: cannot open shared object file
+#
+# and the pod's /health answered 200 the whole time, because the sidecar
+# does not need llama-server to answer /health. The pipeline was dead and
+# the health check was green.
+#
+# The Dockerfile now FAILS THE BUILD if `ldd` reports anything missing,
+# so a broken image cannot be built. But an image that was built before
+# that guard existed can still be sitting on this machine, and this
+# check is the difference between finding that out here and finding it
+# out in a pod.
+#
+# It is skipped, not failed, when the image is not present -- building
+# it takes twenty minutes and this suite is meant to be fast.
+if docker image inspect sammonic:cpu >/dev/null 2>&1; then
+    if docker run --rm --entrypoint sh sammonic:cpu -c "
+        ldd /opt/llamacpp/llama-server 2>&1 | grep -q 'not found'
+    " >/dev/null 2>&1; then
+        bad "sammonic:cpu has UNRESOLVABLE shared libraries"
+        docker run --rm --entrypoint sh sammonic:cpu -c \
+            "ldd /opt/llamacpp/llama-server" 2>&1 | head -20
+    else
+        ok "sammonic:cpu's libraries all resolve"
+    fi
+
+    # And the binary must actually RUN, not merely link.
+    if docker run --rm --entrypoint /opt/llamacpp/llama-server \
+            sammonic:cpu --version >/dev/null 2>&1; then
+        ok "sammonic:cpu's llama-server runs"
+    else
+        bad "sammonic:cpu's llama-server does NOT run"
+        docker run --rm --entrypoint /opt/llamacpp/llama-server \
+            sammonic:cpu --version 2>&1 | head -10
+    fi
+else
+    echo "  skip sammonic:cpu is not built on this machine"
 fi
 
 # ---------------------------------------------------------------- 4. context
@@ -155,7 +282,30 @@ docker run --rm -d --name sammonic-verify \
     -e SAMMONIC_ROOT=/app -e SAMMONIC_PORT=8765 -e SAMMONIC_HOST=0.0.0.0 \
     python:3.11-slim sh -c "pip install --no-cache-dir -q numpy && exec python3 /app/AI/sidecar_server.py" >/dev/null
 
-sleep 6
+sleep 2
+
+# WAIT FOR THE SIDECAR, DO NOT ASSUME IT
+# --------------------------------------
+# The container installs numpy on the way up (the path assertions below
+# import AI/export/gguf_export.py, which needs it), and pip takes longer
+# than a fixed sleep on a cold cache. A fixed `sleep 6` is a race that
+# fails on a slow machine and passes on a fast one, which is the worst
+# kind of test.
+#
+# So: poll /health until it answers, up to two minutes.
+WAITED=0
+while [ "${WAITED}" -lt 120 ]; do
+    if docker exec sammonic-verify python3 -c "
+import urllib.request, json, sys
+with urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=5) as r:
+    d = json.loads(r.read().decode())
+    sys.exit(0 if r.status == 200 and d.get('status') == 'ok' else 1)
+" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 3
+    WAITED=$((WAITED + 3))
+done
 
 # /health
 if docker exec sammonic-verify python3 -c "

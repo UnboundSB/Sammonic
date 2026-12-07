@@ -125,6 +125,27 @@ DEFAULT_NEED_MB = NEED_SERVERS_MB
 # GPU request should fail immediately and say who holds the card, not hang.
 DEFAULT_TIMEOUT = 0.0
 
+# "THE LEASE IS ALREADY HELD BY MY PARENT."
+# ==========================================
+# A coordinator process (the sidecar) takes the lease and then spawns the
+# worker that actually touches the GPU. The worker must NOT take the lease
+# again: an OS file lock is held per open-file-description, so the child's
+# attempt blocks against the parent's own lock, forever.
+#
+# The symptom is a job at 0% CPU with /proc/<pid>/wchan reading
+# `locks_lock_inode_wait`, and nothing anywhere saying "lock".
+#
+# The coordinator sets SAMMONIC_GPU_LEASE_HELD=1 in the child's
+# environment. The child then runs the preflight (so it still checks that
+# there is room on the card) but does not take the file lock, does not
+# write the owner metadata, and does not release anything on the way out.
+#
+# It is an environment variable rather than an inherited file descriptor
+# because msvcrt's byte-range locks are PER-PROCESS on Windows: a child
+# does not inherit them, so descriptor inheritance would work on Linux
+# and deadlock on Windows.
+INHERITED_LEASE = os.environ.get("SAMMONIC_GPU_LEASE_HELD") == "1"
+
 
 class GpuBusy(RuntimeError):
     """Raised when the card is taken, or is in use by something else.
@@ -450,6 +471,9 @@ class GpuLease:
         self._fd = None
         self._held = False
         self._started = None
+        # True when this lease was inherited from a parent that already
+        # holds the lock. See INHERITED_LEASE.
+        self._inherited = False
 
     # -- state ---------------------------------------------------------
     @property
@@ -478,6 +502,35 @@ class GpuLease:
         # Preflight FIRST. It is better to fail immediately on "there is no
         # room" than to take the lease and then find out the hard way.
         preflight(need_mb=self.need_mb, force=self.force)
+
+        # THE PARENT ALREADY HOLDS THE LOCK
+        # ----------------------------------
+        # A coordinator (the sidecar) takes the lease and then spawns the
+        # process that actually touches the GPU. If the child took the
+        # lease again it would block FOREVER, because an OS file lock is
+        # held per open-file-description and the parent's description is
+        # a different one from the child's.
+        #
+        # The symptom is a job that sits at 0% CPU forever, with
+        # /proc/<pid>/wchan reading `locks_lock_inode_wait`. It looks
+        # exactly like a hang, and nothing in the logs says "lock".
+        #
+        # So the parent tells the child, through the environment, that
+        # the lease is already held. The child then:
+        #
+        #   - still runs the preflight (so it still checks that there is
+        #     room on the card)
+        #   - does NOT take the file lock (the parent has it)
+        #   - does NOT write the owner metadata (the parent owns it)
+        #   - does NOT release anything on the way out
+        #
+        # The child is a WORKER, not a second coordinator. It is the
+        # parent's job to serialize.
+        if INHERITED_LEASE:
+            self._held = True
+            self._inherited = True
+            self._started = time.strftime("%Y-%m-%d %H:%M:%S")
+            return self
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # A RAW file descriptor, opened O_RDWR|O_CREAT. Not a Python file
@@ -533,6 +586,12 @@ class GpuLease:
     # -- release -------------------------------------------------------
     def release(self):
         if not self._held:
+            return
+        # An inherited lease has no file descriptor and does not own the
+        # metadata. Releasing it would be a lie: the PARENT still holds
+        # the lock, and the parent releases it when the job ends.
+        if self._inherited:
+            self._held = False
             return
         try:
             # Clear the owner file so a reader does not see a stale owner

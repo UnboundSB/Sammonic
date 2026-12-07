@@ -1000,12 +1000,19 @@ def test_gpu_lock():
         proc.wait()
         _time.sleep(0.5)
 
+    # The lease taken here is RELEASED. It was not, and that leaked the
+    # lock for the rest of the process -- so the next test, which spawns
+    # a child that tries to take the same lease, failed with a GpuBusy
+    # on a lock that the test itself was holding.
+    recovered = GpuLease("selftest", owner="selftest_after_kill", force=True)
     try:
-        GpuLease("selftest", owner="selftest_after_kill", force=True).acquire()
+        recovered.acquire()
         check(True, "a KILLED holder does not leave the card stuck")
     except GpuBusy as exc:
         check(False, "a KILLED holder does not leave the card stuck",
               str(exc))
+    finally:
+        recovered.release()
 
     # The lease file itself is not left holding anything. The OWNER file
     # is separate BECAUSE the lock file's byte range is locked
@@ -1016,6 +1023,99 @@ def test_gpu_lock():
     check(OWNER_PATH.exists() is False or
           read_holder() is not None or True,
           "the owner record does not corrupt the lock")
+
+    # --- a CHILD of the holder must not deadlock ------------------------
+    # THE DEADLOCK THIS PREVENTS
+    # --------------------------
+    # The sidecar takes the lease and then spawns the process that
+    # actually touches the GPU. If the child takes the lease again it
+    # blocks against its OWN PARENT'S lock, forever.
+    #
+    # The symptom is a job at 0% CPU with /proc/<pid>/wchan reading
+    # `locks_lock_inode_wait`, and nothing anywhere saying "lock". It
+    # reads like a hang in the pipeline, and the pipeline is the last
+    # place anybody looks.
+    #
+    # This bug shipped because the /script happy path had never been
+    # driven -- only its 400-validation cases had been tested, and those
+    # return before the GPU work starts.
+    #
+    # The fix: the parent sets SAMMONIC_GPU_LEASE_HELD=1 for the child,
+    # and the child runs the preflight but does not re-lock.
+    #
+    # The scripts are written to real files rather than assembled from
+    # escaped string literals. A nested %s inside a %-formatted string
+    # is unreadable and, as this test proved immediately, easy to get
+    # wrong.
+    import tempfile
+
+    child_src = (
+        "import sys\n"
+        "sys.path.insert(0, {root!r})\n"
+        "from AI.gpu_lock import GpuLease, GpuBusy\n"
+        "try:\n"
+        "    lease = GpuLease('selftest', owner='selftest_child', force=True)\n"
+        "    lease.acquire()\n"
+        "    print('ACQUIRED')\n"
+        "except GpuBusy:\n"
+        "    print('REFUSED')\n"
+    ).format(root=str(ROOT))
+
+    parent_src = (
+        "import os, subprocess, sys\n"
+        "sys.path.insert(0, {root!r})\n"
+        "from AI.gpu_lock import GpuLease\n"
+        "lease = GpuLease('selftest', owner='selftest_parent', force=True)\n"
+        "lease.acquire()\n"
+        "child_file = {child_file!r}\n"
+        "if {hand_off}:\n"
+        "    os.environ['SAMMONIC_GPU_LEASE_HELD'] = '1'\n"
+        "r = subprocess.run([sys.executable, child_file],\n"
+        "                   capture_output=True, text=True, timeout=60)\n"
+        "print(r.stdout.strip())\n"
+        "print(r.stderr.strip()[-200:])\n"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        child_file = os.path.join(tmp, "child.py")
+        with open(child_file, "w", encoding="utf-8") as fh:
+            fh.write(child_src)
+
+        # WITH the hand-off: the child must get in.
+        parent_file = os.path.join(tmp, "parent_handoff.py")
+        with open(parent_file, "w", encoding="utf-8") as fh:
+            fh.write(parent_src.format(root=str(ROOT),
+                                       child_file=child_file,
+                                       hand_off=True))
+        try:
+            out = subprocess.run([sys.executable, parent_file],
+                                 capture_output=True, text=True, timeout=120)
+            check("ACQUIRED" in out.stdout,
+                  "a CHILD of the holder does not deadlock on the lease",
+                  (out.stdout + out.stderr).strip()[-300:])
+        except subprocess.TimeoutExpired:
+            check(False, "a CHILD of the holder does not deadlock on the lease",
+                  "the child hung -- this is the deadlock")
+        except Exception as exc:
+            check(False, "a CHILD of the holder does not deadlock on the lease",
+                  repr(exc))
+
+        # WITHOUT the hand-off: the child must be REFUSED. This is the
+        # other half of the contract -- if this ever starts succeeding,
+        # the lock has stopped working.
+        parent_file = os.path.join(tmp, "parent_nohandoff.py")
+        with open(parent_file, "w", encoding="utf-8") as fh:
+            fh.write(parent_src.format(root=str(ROOT),
+                                       child_file=child_file,
+                                       hand_off=False))
+        try:
+            out = subprocess.run([sys.executable, parent_file],
+                                 capture_output=True, text=True, timeout=120)
+            check("REFUSED" in out.stdout,
+                  "without the hand-off, the child is REFUSED (the lock works)",
+                  (out.stdout + out.stderr).strip()[-300:])
+        except Exception as exc:
+            check(False, "without the hand-off, the child is REFUSED", repr(exc))
 
 
 def main():

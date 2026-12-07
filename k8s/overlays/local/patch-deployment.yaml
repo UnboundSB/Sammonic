@@ -88,6 +88,28 @@ spec:
             # slow pod.
             - name: SAMMONIC_GPU_LAYERS
               value: "0"
+          resources:
+            requests:
+              # THE BASE ASKS FOR 4Gi. A kind node on a laptop has
+              # 4 GB TOTAL, and the pod stays Pending forever with:
+              #
+              #   0/1 nodes are available: 1 Insufficient memory.
+              #
+              # The request is what the scheduler reserves, so it has to
+              # fit in the node's ALLOCATABLE -- not in the pod's
+              # actual usage. The pod's real usage is about 3 GB (the
+              # 2.2 GB GGUF is mmap'd, so it is page cache, plus
+              # llama.cpp's compute buffers).
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              # 3500Mi against a 4 GB node. The model has to fit, and
+              # so does the kube-apiserver and the rest of the node's
+              # own processes.
+              #
+              # ON A REAL CLUSTER, USE THE BASE'S VALUES.
+              cpu: "2"
+              memory: "3500Mi"
           volumeMounts:
             - name: models
               mountPath: /models

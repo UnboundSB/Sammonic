@@ -55,7 +55,28 @@ nodes:
     # The node needs enough CPU and memory for the sidecar (which holds
     # the models) plus the web pods. kind's default (2 CPU) is tight
     # when a 3B model is being served on CPU.
-    extraMounts: []
+    #
+    # THE MODELS ARE MOUNTED FROM THE HOST, NOT COPIED IN
+    # ------------------------------------------------------
+    # The models are already on this machine at D:\sammonic-models. The
+    # hostPath overlay mounts them straight into the pod, which means
+    # they are NOT duplicated into the node's image store and NOT
+    # copied into a volume at startup.
+    #
+    # That is not only faster -- it is the difference between fitting
+    # on the disk and not. The models are 6.4 GB; an image-based route
+    # would need that 6.4 GB in the node's containerd AND another 6.4 GB
+    # in the volume, and the laptop's disk does not have that.
+    #
+    # /mnt/host/d/... is Docker Desktop's translation of D:\... on this
+    # Windows host. On Linux it is just /mnt/sammonic-models.
+    extraMounts:
+      - hostPath: /mnt/host/d/sammonic-models
+        containerPath: /mnt/host/d/sammonic-models
+        readOnly: false
+      - hostPath: /mnt/host/d/hypno maker/dataset
+        containerPath: /mnt/host/d/hypno maker/dataset
+        readOnly: false
   # A worker is not needed: the control-plane node is also a worker in
   # kind, and adding one would just split the same 6 GB card (or the
   # same laptop) across two nodes for no benefit.

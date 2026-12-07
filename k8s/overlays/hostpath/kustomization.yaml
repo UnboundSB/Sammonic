@@ -39,6 +39,42 @@ patches:
   # file that also carries a target.
   - path: patch-pvc.yaml
 
+  # The API pod: the CPU setting and the right-sized resources.
+  - path: patch-deployment.yaml
+
+  # The services become NodePorts so a laptop browser can reach them.
+  #
+  # A JSON 6902 patch, NOT a strategic merge: kustomize's strategic
+  # merge on Service.spec.ports does not carry `nodePort` through. The
+  # rendered Service came out as `type: NodePort` with NO nodePort, so
+  # Kubernetes allocated a random one (31270) -- and the kind cluster's
+  # port mapping expects 30880. The symptom is a cluster that is up,
+  # pods that are Running and Ready, and a browser that cannot connect
+  # to either.
+  #
+  # `add` on an existing member REPLACES it, which is what is wanted
+  # for /spec/type (ClusterIP -> NodePort).
+  - target:
+      kind: Service
+      name: sammonic
+    patch: |-
+      - op: add
+        path: /spec/type
+        value: NodePort
+      - op: add
+        path: /spec/ports/0/nodePort
+        value: 30880
+  - target:
+      kind: Service
+      name: sammonic-web
+    patch: |-
+      - op: add
+        path: /spec/type
+        value: NodePort
+      - op: add
+        path: /spec/ports/0/nodePort
+        value: 30881
+
 images:
   # The image names are set here so that an overlay (or a `kustomize edit
   # set image`) can retag them without touching the manifests. The
