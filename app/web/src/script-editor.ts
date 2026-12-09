@@ -27,6 +27,7 @@ import { customElement, state } from "lit/decorators.js";
 
 import * as api from "./api";
 import { store } from "./state";
+import type { AppState } from "./state";
 
 const encoder = new TextEncoder();
 
@@ -171,19 +172,54 @@ export class ScriptEditor extends LitElement {
   /** Set while an undo/redo is in flight; see `enqueueControl`. */
   private controlInFlight = false;
 
+  /**
+   * The nonce of the editor seed this component has already applied.
+   *
+   * The script panel asks the editor to open a freshly written script by
+   * putting the text in the store. Applying that means re-opening the
+   * piece-table session, so it must happen exactly once per request: the
+   * nonce is what tells a NEW request from the same request being seen
+   * again in a later store snapshot.
+   */
+  private appliedSeedNonce = -1;
+
   /** After the queue drains, pull authoritative text when this is set. */
   private resyncWanted = false;
 
   private alive = true;
 
+  /** The store subscription that watches for an "open this document" request. */
+  private unsubscribe: (() => void) | null = null;
+
   override connectedCallback(): void {
     super.connectedCallback();
+    this.unsubscribe = store.subscribe((next) => {
+      this.applySeedIfPending(next);
+    });
     void this.openSession();
+  }
+
+  /**
+   * Applies a pending "open this document" request from another panel.
+   *
+   * The document lives in the sidecar's piece table, so replacing it means
+   * re-opening the session with the new text as the seed — there is no way
+   * to swap the contents of a live session without either erasing every
+   * byte (a thousand round trips) or re-opening it.
+   */
+  private applySeedIfPending(state: AppState): void {
+    const seed = state.editorSeed;
+    if (seed === null || seed.nonce === this.appliedSeedNonce) return;
+    this.appliedSeedNonce = seed.nonce;
+    store.clearEditorSeed();
+    void this.openSession(seed.text);
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this.alive = false;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
     const id = this.sessionId;
     this.sessionId = null;
     if (id !== null && !this.desynced) {
@@ -195,25 +231,25 @@ export class ScriptEditor extends LitElement {
 
   // -------------------------------------------------------------- session
 
-  private async openSession(): Promise<void> {
-    const seed = store.getState().scriptText;
+  private async openSession(seed?: string): Promise<void> {
+    const text = seed ?? store.getState().scriptText;
     this.status = "opening";
     this.errorText = null;
     this.desynced = false;
     this.consistent = true;
     store.setBusy("editor", true);
     try {
-      const opened = await api.editOpen(seed);
+      const opened = await api.editOpen(text);
       if (!this.alive) return;
       this.sessionId = opened.session;
-      this.lastText = seed;
+      this.lastText = text;
       this.bytes = opened.length;
-      this.chars = seed.length;
+      this.chars = text.length;
       this.pieces = opened.pieces;
       this.canRedo = false;
       this.status = "ready";
-      this.setTextareaValue(seed);
-      store.setScriptText(seed);
+      this.setTextareaValue(text);
+      store.setScriptText(text);
     } catch (err) {
       if (!this.alive) return;
       this.status = "error";

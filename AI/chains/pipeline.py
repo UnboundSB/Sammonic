@@ -192,6 +192,15 @@ class ScriptRequest:
     accept_threshold: float = 0.5
     # Stop when this much of the budget is left unspent.
     tail_reserve_chars: int = 400
+    # The intake phase's outline: a list of {"phase", "brief"} entries in
+    # the planner's own order.
+    #
+    # It is OPTIONAL, and when it is absent the planner uses the static
+    # ARC briefs -- exactly as it did before the intake phase existed.
+    # An outline replaces the WORDS in the briefs and nothing else: the
+    # section count, the character budgets and the paragraph counts are
+    # still decided by the duration alone.
+    outline: Optional[List[Dict]] = None
 
     @property
     def total_chars(self) -> int:
@@ -279,6 +288,37 @@ class ScriptPipeline:
         self.generator.memory = self.memory
 
     # ------------------------------------------------------------ planning
+    def _split_outline(self, outline):
+        """Split an outline into the planner's three brief groups.
+
+        Returns (opening, middle, closing), or None when the outline is
+        absent or is not in the shape the planner expects.
+
+        The middle must line up with MIDDLE POSITIONALLY -- the first
+        journey brief and the second journey brief are different
+        instructions, so they cannot be looked up by phase name. The
+        outline is therefore checked against MIDDLE and is IGNORED
+        WHOLE if it does not match, rather than half-applied: a
+        partially applied outline would give one section the user's
+        words and the next section the default, which is worse than
+        either one on its own.
+        """
+        entries = [e for e in (outline or [])
+                   if isinstance(e, dict) and str(e.get("brief", "")).strip()]
+        if not entries:
+            return None
+
+        opening = entries[0]
+        closing = entries[-1] if len(entries) > 1 else None
+        middle = entries[1:-1] if len(entries) > 2 else []
+
+        if len(middle) != len(MIDDLE):
+            return None
+        for (phase, _), entry in zip(MIDDLE, middle):
+            if str(entry.get("phase", "")) != phase:
+                return None
+        return opening, middle, closing
+
     def plan(self, req: ScriptRequest) -> List[Dict]:
         """The section briefs and their character budgets.
 
@@ -293,10 +333,21 @@ class ScriptPipeline:
 
         with the middle repeating as the script gets longer. See the
         ARC comment for why the close is not optional.
+
+        THE OUTLINE CHANGES THE WORDS, NOT THE ARITHMETIC. When the
+        request carries an intake outline, the briefs come from it
+        instead of the static ARC. The budgets below are computed
+        exactly as they were before the intake phase existed, which is
+        what keeps the duration guarantee intact.
         """
         total = req.total_chars
         if total <= 0:
             return []
+
+        split = self._split_outline(req.outline)
+        opening_brief = split[0]["brief"] if split else OPENING[1]
+        middle_briefs = [e["brief"] for e in split[1]] if split else None
+        closing_brief = split[2]["brief"] if split else CLOSING[1]
 
         # How many sections the duration calls for. `section_chars` is
         # the TARGET size of a section, so the count is the budget
@@ -324,18 +375,22 @@ class ScriptPipeline:
         close_paras = paragraphs_for_chars(close_budget)
 
         plans: List[Dict] = []
-        plans.append({"index": 0, "phase": OPENING[0], "brief": OPENING[1],
+        plans.append({"index": 0, "phase": OPENING[0], "brief": opening_brief,
                       "budget_chars": body_paras * CORPUS_CHARS_PER_PARA,
                       "budget_paras": body_paras})
 
         for i in range(n_body):
-            phase, brief = MIDDLE[i % len(MIDDLE)]
+            phase, default_brief = MIDDLE[i % len(MIDDLE)]
+            if middle_briefs:
+                brief = middle_briefs[i % len(middle_briefs)]
+            else:
+                brief = default_brief
             plans.append({"index": len(plans), "phase": phase, "brief": brief,
                           "budget_chars": body_paras * CORPUS_CHARS_PER_PARA,
                           "budget_paras": body_paras})
 
         plans.append({"index": len(plans), "phase": CLOSING[0],
-                      "brief": CLOSING[1],
+                      "brief": closing_brief,
                       "budget_chars": close_paras * CORPUS_CHARS_PER_PARA,
                       "budget_paras": close_paras})
         return plans

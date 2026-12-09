@@ -43,6 +43,16 @@ from AI.chains.generator import (  # noqa: E402
     TEMPO,
     GeneratorChain,
 )
+from AI.chains.intake import (  # noqa: E402
+    MIDDLE_PHASES,
+    Brief,
+    build_brief,
+    extract_avoid,
+    extract_tone,
+    first_sentence,
+    parse_duration,
+    refine_brief,
+)
 from AI.chains.memory import (  # noqa: E402
     MEMORY_GRAMMAR,
     MemoryLayer,
@@ -80,6 +90,27 @@ class _FakeLLM:
 
     def invoke(self, *a, **k):
         raise AssertionError("the fake LLM must not be called")
+
+
+class _AnsweringLLM:
+    """A stand-in that answers with a fixed string.
+
+    It records what it was asked, so a test can check that the intake
+    prompt actually carries the user's context.
+    """
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    def invoke(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        return _AnsweringResponse(self.answer)
+
+
+class _AnsweringResponse:
+    def __init__(self, content):
+        self.content = content
 
 
 def check(condition, label, detail=""):
@@ -375,6 +406,231 @@ def test_token_estimate():
     check(estimate_tokens("") == 1, "an empty string is still one token")
     check(estimate_tokens("a" * 400) == 100,
           "400 characters estimate to 100 tokens")
+
+
+def test_intake():
+    """The intake phase: freeform context -> brief -> outline.
+
+    Three things have to hold, and they are three different kinds of
+    thing:
+
+      1. THE DETERMINISTIC LAYER MUST NEVER FAIL. It is the floor, and
+         a floor that can fail is not a floor.
+
+      2. THE MODEL LAYER MUST NOT BE A DEPENDENCY. When it fails, the
+         run continues with the deterministic brief. An intake phase
+         that can take the pipeline down is worse than no intake phase
+         at all, because the pipeline worked before it.
+
+      3. THE OUTLINE MUST NOT CHANGE THE ARITHMETIC. It replaces the
+         WORDS in the briefs and nothing else. The duration guarantee
+         is measured, delicate and heavily tested, and a feature that
+         quietly altered the budgets would break it without breaking a
+         single other test.
+    """
+    print("\n== the intake phase ==")
+
+    from AI.chains.pipeline import MIDDLE, ScriptPipeline, ScriptRequest
+
+    # ---- the duration -----------------------------------------------
+    check(parse_duration("about 20 minutes") == 20.0,
+          "the duration is read out of the context")
+    check(parse_duration("a 45 min session") == 45.0,
+          "the short form of minutes is read")
+    check(parse_duration("2 hours") == 120.0,
+          "hours are converted to minutes")
+    check(parse_duration("half an hour") == 30.0,
+          "half an hour is thirty minutes")
+    check(parse_duration("an hour and a half") == 90.0,
+          "an hour and a half is ninety minutes")
+    check(parse_duration("no duration in here at all") is None,
+          "a context with no duration returns None, not zero")
+    check(parse_duration("") is None,
+          "an empty context has no duration")
+
+    # ---- the prohibitions -------------------------------------------
+    avoid = extract_avoid("I want a calm session. No counting, no chanting.")
+    check("counting" in avoid,
+          "a prohibition is extracted from the context", f"got {avoid}")
+    check("chanting" in avoid,
+          "a second prohibition is extracted too", f"got {avoid}")
+    check(extract_avoid("no not really just something") == [],
+          "negations of noise are not prohibitions",
+          f"got {extract_avoid('no not really just something')}")
+    check(extract_avoid("without any candles on the table")[0].startswith("candles"),
+          "a 'without' prohibition is extracted",
+          f"got {extract_avoid('without any candles on the table')}")
+    sister_avoid = extract_avoid("don't mention my sister")
+    check(sister_avoid and sister_avoid[0].startswith("sister"),
+          "a 'don't mention' prohibition is extracted",
+          f"got {sister_avoid}")
+
+    # ---- the tone ----------------------------------------------------
+    check(extract_tone("a slow and warm evening") == "slow",
+          "the tone is read out of the context")
+    check(extract_tone("nothing here") == "",
+          "a context with no tone word has no tone")
+
+    # ---- the scene ---------------------------------------------------
+    check(first_sentence("A lighthouse at dusk. The sea is slow.") ==
+          "A lighthouse at dusk",
+          "the scene is the first sentence")
+    dr_scene = first_sentence("Dr. Ellis's garden in autumn")
+    check(dr_scene == "Dr. Ellis's garden in autumn",
+          "an abbreviation does not end the sentence",
+          f"got {dr_scene!r}")
+
+    # ---- the deterministic brief --------------------------------------
+    brief = build_brief(context="A quiet harbour at dawn. No counting.",
+                         minutes=10.0, theme="")
+    check(brief.source == "context",
+          "the deterministic brief says where it came from")
+    check(brief.scene.startswith("A quiet harbour"),
+          "the scene came from the context", f"got {brief.scene!r}")
+    check(brief.avoid == ["counting"],
+          "the prohibition came through", f"got {brief.avoid}")
+    check(bool(brief.opening_brief), "the brief has an opening")
+    check(len(brief.middle_briefs) == len(MIDDLE_PHASES),
+          "the brief has one middle brief per middle phase",
+          f"got {len(brief.middle_briefs)} want {len(MIDDLE_PHASES)}")
+    check(bool(brief.closing_brief), "the brief has a close")
+
+    # The prohibition must be in EVERY brief, because a prohibition
+    # that is honoured in the induction and ignored in the close is not
+    # a prohibition.
+    all_briefs = [brief.opening_brief] + brief.middle_briefs + [brief.closing_brief]
+    check(all("counting" in b for b in all_briefs),
+          "the prohibition is in every section's brief")
+
+    # And the close must NOT ask for a count when counting is
+    # prohibited. "Count them awake" and "do not mention counting" in
+    # the same brief are two incompatible instructions.
+    check("Count them awake" not in brief.closing_brief,
+          "a prohibited count is dropped from the close",
+          f"got {brief.closing_brief!r}")
+    check("Leave the scene behind" in brief.closing_brief,
+          "the rest of the close survives the dropped count")
+
+    # A close with NO counting prohibition keeps the count: it is the
+    # standard waking close and it is in the training data.
+    uncounted = build_brief(context="A quiet harbour at dawn.", minutes=10.0)
+    check("Count them awake" in uncounted.closing_brief,
+          "the count stays in the close when counting is not prohibited")
+
+    # The scene must be in every brief too. That is the whole point of
+    # the intake phase: the user's material reaches every section, not
+    # just the theme line.
+    check(all("harbour" in b for b in all_briefs),
+          "the scene is in every section's brief")
+
+    # ---- the model layer ---------------------------------------------
+    answer = ("SCENE: a stone lighthouse above a cold green sea\n"
+              "OPENING: the smell of salt on wet stone\n"
+              "CLOSING: the first grey light on the water\n"
+              "TONE: cold, slow, wide open")
+    llm = _AnsweringLLM(answer)
+    model_brief = refine_brief(llm, build_brief(context="a lighthouse", minutes=5))
+    check(model_brief.source == "model",
+          "a good model answer is used", f"got {model_brief.source}")
+    check(model_brief.scene == "a stone lighthouse above a cold green sea",
+          "the model's scene is taken", f"got {model_brief.scene!r}")
+    check("salt" in model_brief.opening_brief,
+          "the model's opening image reaches the opening brief")
+    check(all("lighthouse" in b for b in
+              [model_brief.opening_brief] + model_brief.middle_briefs +
+              [model_brief.closing_brief]),
+          "the model's scene reaches every section's brief")
+    check(len(llm.calls) == 1,
+          "the model layer costs exactly one call", f"got {len(llm.calls)}")
+    prompt = llm.calls[0][0][0]["content"]
+    check("a lighthouse" in prompt,
+          "the model's prompt carries the user's context")
+
+    # ---- the model layer must not be a dependency ----------------------
+    class _ExplodingLLM:
+        def invoke(self, *a, **k):
+            raise RuntimeError("the server is down")
+
+    fallback = refine_brief(_ExplodingLLM(),
+                            build_brief(context="a lighthouse", minutes=5))
+    check(fallback.source == "fallback",
+          "a model failure is recorded as a fallback", f"got {fallback.source}")
+    check(bool(fallback.opening_brief) and bool(fallback.middle_briefs),
+          "the brief still exists after a model failure")
+    check("lighthouse" in fallback.opening_brief,
+          "the deterministic brief survives a model failure")
+
+    thin = refine_brief(_AnsweringLLM("SCENE: sea\nOPENING: wind"),
+                        build_brief(context="a lighthouse", minutes=5))
+    check(thin.source == "fallback",
+          "a too-thin model answer is refused", f"got {thin.source}")
+
+    # ---- the outline --------------------------------------------------
+    outline = brief.to_outline()
+    check(len(outline) == len(MIDDLE_PHASES) + 2,
+          "the outline is induction + the middle + close",
+          f"got {len(outline)}")
+    check(outline[0]["phase"] == "induction",
+          "the outline opens with the induction")
+    check(outline[-1]["phase"] == "close",
+          "the outline closes with the close")
+    check([o["phase"] for o in outline[1:-1]] == list(MIDDLE_PHASES),
+          "the outline's middle matches the planner's middle")
+    check([p for p, _ in MIDDLE] == list(MIDDLE_PHASES),
+          "the intake's middle phases match the planner's MIDDLE",
+          f"got {[p for p, _ in MIDDLE]}")
+
+    # ---- the outline must not change the arithmetic --------------------
+    pipe = ScriptPipeline(generator=GeneratorChain(llm=_FakeLLM()),
+                          discriminator=None)
+    for minutes in (1, 2, 4, 10, 20, 30, 45):
+        plain = ScriptRequest(theme="a lighthouse", minutes=minutes,
+                              section_chars=1800)
+        with_outline = ScriptRequest(theme="a lighthouse", minutes=minutes,
+                                     section_chars=1800, outline=outline)
+        ps_plain = pipe.plan(plain)
+        ps_out = pipe.plan(with_outline)
+
+        check(len(ps_plain) == len(ps_out),
+              f"{minutes} min: the outline does not change the section count",
+              f"{len(ps_plain)} vs {len(ps_out)}")
+        check([p["budget_chars"] for p in ps_plain] ==
+              [p["budget_chars"] for p in ps_out],
+              f"{minutes} min: the outline does not change the budgets")
+        check([p["budget_paras"] for p in ps_plain] ==
+              [p["budget_paras"] for p in ps_out],
+              f"{minutes} min: the outline does not change the paragraphs")
+        check([p["phase"] for p in ps_plain] == [p["phase"] for p in ps_out],
+              f"{minutes} min: the outline does not change the phases")
+        check(all(o["brief"] != p["brief"]
+                  for o, p in zip(ps_out, ps_plain)),
+              f"{minutes} min: the outline DOES change the briefs")
+
+    # ---- a malformed outline is ignored, not half-applied ---------------
+    for bad in (
+        [],
+        [{"phase": "induction", "brief": "only an opening"}],
+        [{"phase": "induction", "brief": "a"},
+         {"phase": "nonsense", "brief": "b"},
+         {"phase": "close", "brief": "c"}],
+        [{"phase": "induction", "brief": "a"},
+         {"phase": "journey", "brief": "b"},
+         {"phase": "close", "brief": "c"}],
+        "not a list",
+    ):
+        bad_req = ScriptRequest(theme="t", minutes=10, outline=bad)
+        bad_plans = pipe.plan(bad_req)
+        good_plans = pipe.plan(ScriptRequest(theme="t", minutes=10))
+        check([p["brief"] for p in bad_plans] ==
+              [p["brief"] for p in good_plans],
+              f"a malformed outline is ignored entirely: {str(bad)[:40]}")
+
+    # ---- the brief survives a round trip through JSON -------------------
+    restored = Brief.from_dict(json.loads(json.dumps(brief.to_dict())))
+    check(restored.to_dict() == brief.to_dict(),
+          "a brief survives a JSON round trip")
+    check(Brief.from_dict(None).to_dict() == Brief().to_dict(),
+          "an empty dict rebuilds an empty brief, it does not raise")
 
 
 def test_plan():
@@ -1135,6 +1391,7 @@ def main():
     test_identity()
     test_shared_prompt()
     test_token_estimate()
+    test_intake()
     test_plan()
     test_adaptive_budget()
     test_pipeline_wiring()

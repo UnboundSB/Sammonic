@@ -1,5 +1,5 @@
 # =============================================================================
-# WHERE THE APP ACTUALLY STANDS -- 2026-12-06
+# WHERE THE APP ACTUALLY STANDS -- 2026-12-09
 # =============================================================================
 #
 # Read this before promising anything about completeness. The pipeline works.
@@ -71,8 +71,78 @@
 # THE BUILD if anything says "not found". A broken image cannot reach a
 # cluster.
 #
+# =============================================================================
+# THE INTAKE PHASE AND BOTH UIs NOW EXIST
+# =============================================================================
+#
+# The two things this file listed as "does not exist yet" -- the intake
+# phase and the UIs that call the pipeline -- are both built.
+#
+# THE INTAKE PHASE (AI/chains/intake.py)
+# --------------------------------------
+# Freeform context -> a brief -> an outline -> the section briefs the
+# pipeline writes from.
+#
+#   context ---> brief (scene, opening image, closing image, tone,
+#   |                   prohibitions)
+#   |         -> outline (one instruction per section)
+#   |         -> the planner uses the outline's briefs
+#   v
+# the script
+#
+# It has two layers, and the split is the design:
+#
+#   - DETERMINISTIC. Parses the context by rule: the duration ("about
+#     twenty minutes"), the prohibitions ("no counting"), the tone, the
+#     scene. Never fails, costs nothing, and is the FLOOR.
+#
+#   - MODEL-ASSISTED. One call to G that finds the images in what the
+#     user wrote. It is the only layer that can read "the smell of wet
+#     earth after rain" and know it is an IMAGE rather than a topic.
+#
+# The model layer is NEVER a dependency. When it fails the run continues
+# with the deterministic brief, because an intake phase that can take the
+# pipeline down is worse than no intake phase at all -- the pipeline
+# worked before it.
+#
+# THE OUTLINE CHANGES THE WORDS, NOT THE ARITHMETIC. The section count,
+# the budgets and the paragraph counts still come from the duration alone.
+# That calibration is measured, delicate and heavily tested, and a feature
+# that quietly altered the budgets would break the duration guarantee
+# without breaking a single other test. There is a test that compares the
+# plan with and without an outline at twelve durations.
+#
+# Verified offline: 318 chain checks, 0 failing (81 of them new).
+# Verified through the sidecar: 20 checks, 0 failing
+# (AI/selftest_intake_wiring.py).
+#
+# NOT yet verified: the intake's LIVE model layer -- the one call to G
+# that finds the images. It needs the card, and it was written while the
+# machine was low on RAM. Run `python AI/chains/selftest_chains.py --live`
+# when there is room.
+#
+# THE UIs NOW CALL THE PIPELINE
+# -----------------------------
+#   - app/web/src/script-panel.ts: a new Lit panel. The user's words go
+#     in a textarea; the panel posts /script, follows the job, and shows
+#     the BRIEF and the OUTLINE back -- because when a script is wrong,
+#     the first question is "what did the brief actually say?", and the
+#     brief has to be visible.
+#   - hypno_maker.py: a "WRITE SCRIPT" panel that does the same through
+#     the sidecar with stdlib urllib, a background thread and the
+#     existing message queue.
+#
+# Both are wired to /script, and /script/read is the editor's way in
+# (the editor's document lives in the sidecar's piece table, so opening
+# a file means re-opening the session with it as the seed).
+#
+# The two GPU paths -- the script job (llama-server, ~3 GB) and the TTS
+# render (Chatterbox, ~2.5 GB) -- are MUTUALLY EXCLUSIVE in the Tkinter
+# GUI, because 6 GB of card cannot hold both.
+#
+# =============================================================================
 # WHAT WORKS, PROVEN ON THIS MACHINE
-# ----------------------------------
+# =============================================================================
 #
 #   python AI/chains/run_script.py --theme "a lighthouse at dusk" \
 #          --minutes 5 --render --bed sea
@@ -102,38 +172,21 @@
 # WHAT DOES NOT EXIST YET
 # -----------------------
 #
-# 1. THE INTAKE / BRIEF PHASE  <-- the user's stated next request
-#    The creator supplies freeform context -- theme, how customised it must
-#    be, personal history, "the trauma was zyx" -- and the system turns it
-#    into a structured [kind] statement list, which then drives the plan.
-#    Right now the pipeline starts from a one-line --theme. There is no
-#    first-pass conversation and no outline.
+# 1. THE INTAKE'S LIVE MODEL LAYER
+#    The deterministic layer is proven and the model layer is written, but
+#    the model layer has not been run against a served G. It needs the card.
 #
-# 2. THE APP UI
-#    Two UIs exist and NEITHER calls the script pipeline:
-#
-#      - hypno_maker.py (Tkinter, 320 lines) loads an EXISTING script.txt
-#        and renders TTS from it. It cannot make a script.
-#      - app/web (Lit, ~6 panels) has script-editor, lint-panel,
-#        dataset-panel, train-panel, generate-panel. There is NO
-#        script-panel: the frontend has no way to POST /script.
-#
-#    The pipeline is reachable from the CLI and from the sidecar's HTTP
-#    API, and from nothing else. The GUI can only ever replay what is
-#    already there -- which is the hole that /script was added to fill on
-#    the backend, and the frontend half of that fix is unwritten.
-#
-# 3. THE TRAINED MODELS
+# 2. THE TRAINED MODELS
 #    - D (the discriminator): NOT TRAINED. The pipeline runs on the lint
 #      gate alone. The whole point of D -- catching drift and blandness
 #      that the linter cannot see -- is not yet in the loop.
 #    - G (the generator): NOT TRAINED. Running the base model, so the
 #      paragraphs are 27% shorter than the corpus and the duration drifts.
 #
-# 4. THE ADVERSARIAL LOOP (G + frozen D, rejection sampling / DPO)
+# 3. THE ADVERSARIAL LOOP (G + frozen D, rejection sampling / DPO)
 #    Not started. It needs a trained D first.
 #
-# 5. THE CORPUS
+# 4. THE CORPUS
 #    dataset/raw has ONE script (seed_session.txt, 32 KB). The gate wants
 #    30 scripts and 50 samples. dataset/generated is EMPTY, so D's stage 2
 #    (real-vs-fake) has no negatives to learn from.
@@ -143,38 +196,26 @@
 #
 # The user's priority is explicit: "build the pipeline that produces the
 # script first we will tune models thereafter." The pipeline IS built and
-# proven. So the tuning phase can start -- but it is BLOCKED on the corpus,
-# and the corpus is BLOCKED on... nothing, actually. Bootstrap is ready to
-# run.
-#
-# But there is one thing that is NOT blocked and that the user asked for by
-# name: the INTAKE/BRIEF PHASE. It is the front door of the product. The
-# user described it in detail: a first pass where the creator says what
-# they want, how custom, their history, and the system summarises it into
-# a list and then generates along that outline with adequate paragraph
-# counts and lengths.
+# proven, and the app around it now exists. So the tuning phase can start
+# -- and it is BLOCKED on the corpus, and the corpus is BLOCKED on...
+# nothing, actually. Bootstrap is ready to run.
 #
 # So the recommendation is:
 #
-#   1. INTAKE/BRIEF PHASE      -- the user's explicit ask, unblocked,
-#                                 and it is the difference between a tool
-#                                 and a product
-#   2. THE UI (script-panel)   -- the frontend half of /script, so the
-#                                 thing that actually makes the script is
-#                                 one button away
-#   3. CORPUS BOOTSTRAP        -- 30+ generated scripts, unattended
-#   4. TRAIN D, then G         -- now unblocked by 3
-#   5. THE ADVERSARIAL LOOP    -- needs 4
+#   1. CORPUS BOOTSTRAP        -- 30+ generated scripts, unattended
+#   2. TRAIN D, then G         -- now unblocked by 1
+#   3. THE ADVERSARIAL LOOP    -- needs 2
+#   4. LIVE-VERIFY THE INTAKE  -- one card-minute, closes the last gap
 #
-# Steps 1 and 2 are the app. Steps 3-5 are the tuning. The user said the
-# tuning comes after, and that is exactly the order this is in.
+# Steps 1-3 are the tuning. The user said the tuning comes after, and
+# that is exactly the order this is in.
 #
 # =============================================================================
 # THE CORPUS BOOTSTRAP IS THE ONE LONG POLE
 # =============================================================================
 #
-# It is unattended and it takes a while, which means it can run WHILE the
-# intake phase and the UI are being built. It should start first.
+# It is unattended and it takes a while, which means it can run WHILE
+# other things are being finished. It should start first.
 #
 #   for i in $(seq 1 30); do
 #     python AI/model/inference.py --base-only \

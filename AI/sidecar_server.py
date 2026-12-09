@@ -492,6 +492,23 @@ def route_script(payload):
     """
     payload = payload or {}
     theme = payload.get("theme") or "a lighthouse at dusk, with a slow sea"
+    context = payload.get("context") or ""
+    if not isinstance(context, str):
+        raise HttpError(400, f"'context' must be a string, got {type(context).__name__}")
+    # The context is free text from a textarea. It goes into a FILE,
+    # not onto the command line: the argv limit is 32 KB on Windows and
+    # the context is exactly the kind of long input that hits it.
+    context_path = None
+    if context.strip():
+        if len(context) > 20000:
+            raise HttpError(400, "'context' must be 20000 characters or less")
+        # It goes in the job-log directory, not the project root: the
+        # directory is already git-ignored, and the child deletes the
+        # file once it has read it.
+        os.makedirs(LOG_DIR, exist_ok=True)
+        context_path = LOG_DIR / f"context-{os.getpid()}-{int(time.time())}.txt"
+        context_path.write_text(context, encoding="utf-8")
+
     minutes = payload.get("minutes")
     if minutes is None:
         minutes = 10.0
@@ -521,6 +538,10 @@ def route_script(payload):
         "--minutes", str(minutes),
         "--out", str(out_path),
     ]
+    if context_path is not None:
+        argv += ["--context-file", str(context_path)]
+    if payload.get("no_intake_model"):
+        argv.append("--no-intake-model")
 
     render = bool(payload.get("render"))
     if render:
@@ -552,10 +573,55 @@ def route_script(payload):
 
     job = _start_job("script", argv, ROOT,
                      {"theme": str(theme), "minutes": minutes,
-                      "out": str(out_path), "render": render},
+                      "context": context, "out": str(out_path),
+                      "render": render},
                      needs_gpu=True)
     return {"job": job.id, "theme": str(theme), "minutes": minutes,
-            "out": str(out_path), "render": render}
+            "context": context, "out": str(out_path), "render": render}
+
+
+def route_script_read(payload):
+    """Read a script file so the editor can open it.
+
+    The editor's document lives in the piece table, not in a browser
+    buffer, so "open this script" has to come through here: the file is
+    read once and seeded into a fresh piece-table session.
+
+    The path is confined to the project root. This route exists so the
+    browser can open a script the pipeline just wrote -- it is not a
+    general file browser, and a general file browser would let any
+    page that can reach the sidecar read the whole disk.
+    """
+    raw = (payload or {}).get("path") or "script.txt"
+    if not isinstance(raw, str):
+        raise HttpError(400, f"'path' must be a string, got {type(raw).__name__}")
+
+    path = Path(raw)
+    if not path.is_absolute():
+        path = ROOT / path
+    try:
+        resolved = path.resolve()
+    except OSError as exc:
+        raise HttpError(400, f"'path' is not readable: {exc}") from exc
+
+    root = ROOT.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise HttpError(400, f"'path' must be inside the project root: {root}") from exc
+
+    if not resolved.is_file():
+        raise HttpError(400, f"script not found: {resolved}")
+
+    try:
+        text = resolved.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise HttpError(400, f"script is not UTF-8 text: {resolved}") from exc
+    except OSError as exc:
+        raise HttpError(400, f"script is not readable: {exc}") from exc
+
+    return {"path": str(resolved), "text": text,
+            "bytes": len(text.encode("utf-8"))}
 
 
 def route_generate(payload):
@@ -884,6 +950,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/script":
                     job = route_script(body)
                     return self._send(202, job)
+                if path == "/script/read":
+                    return self._send(200, route_script_read(body))
                 if path == "/generate":
                     job = route_generate(body)
                     return self._send(202, job)

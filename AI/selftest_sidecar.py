@@ -172,6 +172,21 @@ call("POST", "/generate", {"script": "script.txt", "reference": "definitely_not_
 # this is safe to run anywhere -- no models, no lease, no minutes.
 call("POST", "/script", {"theme": "a lighthouse", "minutes": -5}, expect=400)
 call("POST", "/script", {"theme": "a lighthouse", "minutes": "not a number"}, expect=400)
+call("POST", "/script", {"theme": "a lighthouse", "minutes": 9999}, expect=400)
+call("POST", "/script", {"theme": "a lighthouse", "context": 12345}, expect=400)
+call("POST", "/script", {"theme": "a lighthouse", "context": "x" * 30000}, expect=400)
+
+# --- /script/read: the editor's way in ---------------------------------
+# The editor's document lives in the sidecar's piece table, so "open this
+# script" has to come through here. The path is confined to the project
+# root -- this route must not be a general file browser.
+st, body = call("POST", "/script/read", {"path": "script.txt"})
+check("script/read reads a script", st == 200 and isinstance(body.get("text"), str),
+      f"status={st}")
+check("script/read reports the byte length",
+      isinstance(body.get("bytes"), int) and body.get("bytes") == len(body.get("text", "").encode("utf-8")))
+call("POST", "/script/read", {"path": "definitely_not_here.txt"}, expect=400)
+call("POST", "/script/read", {"path": "../../etc/hosts"}, expect=400)
 
 # --- /script: the HAPPY path, opt-in ----------------------------------
 # This is the test that would have caught the GPU-lease deadlock. It is
@@ -182,7 +197,13 @@ if LIVE_SCRIPT:
     print(f"\n-- live /script ({SCRIPT_MINUTES} minute(s)) --")
     st, body = call("POST", "/script",
                     {"theme": "a lighthouse at dusk, with a slow sea",
-                     "minutes": SCRIPT_MINUTES}, expect=202)
+                     "minutes": SCRIPT_MINUTES,
+                     # The intake phase's input. It goes through the brief
+                     # and comes back as an outline.
+                     "context": "A stone lighthouse above a cold green sea. "
+                                "The smell of salt on wet stone. No counting. "
+                                "Slow and wide open."},
+                    expect=202)
     script_job = body.get("job")
     check("script returned a job id", bool(script_job))
 
@@ -208,6 +229,17 @@ if LIVE_SCRIPT:
 
         if sbody.get("state") == "done":
             check("script job produced a result payload", bool(sbody.get("result")))
+            result = sbody.get("result") or {}
+            brief = result.get("brief") or {}
+            outline = result.get("outline") or []
+            check("the result carries the brief", bool(brief))
+            check("the brief carries the prohibition",
+                  "counting" in (brief.get("avoid") or []),
+                  f"got {brief.get('avoid')}")
+            check("the result carries the outline", len(outline) >= 3,
+                  f"got {len(outline)} entries")
+            check("every outline entry has a brief",
+                  all(o.get("brief") for o in outline))
             print("    result:", json.dumps(sbody.get("result"))[:300])
         else:
             print("    script job error:", sbody.get("error"))

@@ -58,6 +58,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(os.environ.get("SAMMONIC_ROOT") or
             str(Path(__file__).resolve().parent.parent.parent))
@@ -65,6 +66,7 @@ sys.path.insert(0, str(ROOT))
 
 from AI.chains.discriminator import DiscriminatorChain  # noqa: E402
 from AI.chains.generator import GeneratorChain, build_llm  # noqa: E402
+from AI.chains.intake import build_brief, parse_duration, refine_brief  # noqa: E402
 from AI.chains.memory import MemoryLayer, ReferenceMemory  # noqa: E402
 from AI.chains.pipeline import ScriptPipeline, ScriptRequest  # noqa: E402
 from AI.chains.serve import (  # noqa: E402
@@ -96,7 +98,9 @@ def emit_result(payload):
 
 
 # ------------------------------------------------------------------ the run
-def generate_script(theme: str, minutes: float,
+def generate_script(theme: str, minutes: Optional[float] = None,
+                    context: str = "",
+                    intake_model: bool = True,
                     section_chars: int = 1800,
                     max_attempts: int = 3,
                     accept_threshold: float = 0.5,
@@ -111,6 +115,17 @@ def generate_script(theme: str, minutes: float,
                     progress=None) -> dict:
     """Run the chain and return the result.
 
+    `context` is the user's FREEFORM description of what they want. It
+    goes through the intake phase (AI/chains/intake.py), which turns it
+    into a brief and an outline, and the outline's briefs replace the
+    static ARC briefs in the plan. The SHAPE of the script -- the number
+    of sections, the budgets, the paragraph counts -- is still decided
+    by the duration alone.
+
+    `minutes` may be None, in which case the duration is read out of the
+    context ("about twenty minutes"). An explicit duration always wins
+    over one found in the context.
+
     `progress` is an optional callable: it is called with
     (section_index, total_sections, section_result) after each section,
     so the caller can emit heartbeats without this function knowing
@@ -118,6 +133,30 @@ def generate_script(theme: str, minutes: float,
     """
     llm = build_llm(generator_url, generator_model)
     generator = GeneratorChain(llm)
+
+    # ---- the intake phase ---------------------------------------------
+    # The brief is built FIRST, before the pipeline exists, because the
+    # brief is what the pipeline is planned around.
+    #
+    # The deterministic layer always runs. The model layer is one extra
+    # call to G and it can fail without failing the run -- the whole
+    # point of the floor.
+    brief = build_brief(context=context, minutes=minutes, theme=theme)
+    minutes = brief.minutes
+    theme = brief.theme or theme
+    outline = brief.to_outline()
+
+    if brief.context.strip():
+        if intake_model:
+            brief = refine_brief(llm, brief)
+            outline = brief.to_outline()
+        note(f"intake ({brief.source}): scene = {brief.scene[:120]!r}")
+        for n in brief.notes:
+            note(f"  intake: {n}")
+        if progress:
+            progress(-1, 0, None)
+    else:
+        note("no context was given: the static ARC briefs are in use")
 
     memory = MemoryLayer(capacity=memory_capacity, max_chars=memory_max_chars)
     reference = ReferenceMemory()
@@ -139,7 +178,8 @@ def generate_script(theme: str, minutes: float,
     req = ScriptRequest(theme=theme, minutes=minutes,
                         section_chars=section_chars,
                         max_attempts=max_attempts,
-                        accept_threshold=accept_threshold)
+                        accept_threshold=accept_threshold,
+                        outline=outline if brief.context.strip() else None)
 
     # The pipeline calls this after each section is DONE. That is the
     # honest granularity: a section is the unit of work, and a section
@@ -159,6 +199,8 @@ def generate_script(theme: str, minutes: float,
 
     summary = result.to_dict()
     summary["script_path"] = str(out_path) if out_path else None
+    summary["brief"] = brief.to_dict()
+    summary["outline"] = outline
     return summary
 
 
@@ -227,7 +269,20 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--theme", default="a lighthouse at dusk, with a slow sea")
-    ap.add_argument("--minutes", type=float, default=5.0)
+    ap.add_argument("--minutes", type=float, default=None,
+                    help="the length in minutes; if omitted, it is read out "
+                         "of --context, and defaults to 5")
+    ap.add_argument("--context", default="",
+                    help="the user's own words about what they want; this "
+                         "goes through the intake phase and becomes the "
+                         "outline the sections are written from")
+    ap.add_argument("--context-file", default=None,
+                    help="read the context from a file instead of the "
+                         "command line (the sidecar uses this, so a long "
+                         "context cannot run into the argv limit)")
+    ap.add_argument("--no-intake-model", action="store_true",
+                    help="skip the model layer of the intake phase and use "
+                         "only the deterministic one")
     ap.add_argument("--out", default=str(ROOT / "script.txt"))
     ap.add_argument("--section-chars", type=int, default=1800)
     ap.add_argument("--max-attempts", type=int, default=3)
@@ -264,14 +319,46 @@ def main(argv=None):
     if not out_path.is_absolute():
         out_path = ROOT / out_path
 
+    # A context file is the sidecar's route, because a long context does
+    # not belong on a command line -- the argv limit is 32 KB on Windows
+    # and the context is free text from a textarea.
+    context = args.context
+    if args.context_file:
+        context_path = Path(args.context_file)
+        if not context_path.is_absolute():
+            context_path = ROOT / context_path
+        try:
+            context = context_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"ERROR: could not read the context file "
+                  f"{context_path}: {exc}", file=sys.stderr)
+            return 1
+        # The context file is scratch: it exists so a long textarea does
+        # not have to fit in an argv, and it is deleted as soon as it has
+        # been read. Leaving it behind would accumulate one file per job.
+        try:
+            context_path.unlink()
+        except OSError:
+            pass
+
+    # The duration: the command line wins, then the context, then the
+    # historical default. The order matters -- a caller that asked for
+    # ten minutes must get ten minutes even if the context rambles about
+    # "a twenty minute session".
+    minutes = args.minutes
+    if minutes is None:
+        minutes = parse_duration(context) or 5.0
+
     d_gguf = Path(args.d_gguf) if args.d_gguf else default_d_gguf()
     exe = find_llama_server()
 
     if args.dry_run:
         print("== DRY RUN ==")
         print(f"theme          : {args.theme}")
-        print(f"minutes        : {args.minutes}")
-        print(f"budget         : {int(args.minutes * 60 * 11.42)} chars "
+        print(f"minutes        : {minutes}")
+        print(f"context        : {context[:200] or '(none)'}")
+        print(f"intake model   : {'no' if args.no_intake_model else 'yes'}")
+        print(f"budget         : {int(minutes * 60 * 11.42)} chars "
               f"(at 22.84 chars/sec x tempo {TEMPO})")
         print(f"script out     : {out_path}")
         print(f"llama-server   : {exe or 'NOT FOUND'}")
@@ -309,7 +396,14 @@ def main(argv=None):
         note("servers up")
 
         def on_section(i, total, section):
+            if section is None:
+                # The intake heartbeat. There is no section yet, so the
+                # counters are absent and the UI shows "reading the
+                # brief" instead of a fraction.
+                emit_progress({"stage": "intake"})
+                return
             emit_progress({
+                "stage": "script",
                 "i": i, "total": total,
                 "chars": section.chars,
                 "attempts": section.attempts,
@@ -319,7 +413,9 @@ def main(argv=None):
 
         summary = generate_script(
             theme=args.theme,
-            minutes=args.minutes,
+            minutes=minutes,
+            context=context,
+            intake_model=not args.no_intake_model,
             section_chars=args.section_chars,
             max_attempts=args.max_attempts,
             accept_threshold=args.accept_threshold,
@@ -343,6 +439,11 @@ def main(argv=None):
         "memory": summary["memory"],
         "reference": summary["reference"],
         "elapsed_s": round(time.time() - started, 1),
+        # The brief and the outline come back with the result so the UI
+        # can show what the intake decided. A script whose outline is
+        # invisible is a script whose failures are undebuggable.
+        "brief": summary.get("brief"),
+        "outline": summary.get("outline"),
     }
 
     if args.render:

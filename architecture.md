@@ -237,6 +237,17 @@ POST /dataset/build   { "raw_dir": "dataset/raw" }        # optional
 POST /train           { "config": "AI/training/config.yaml", "resume": null }
         → 202 { "job": "train_<ts>_<rand>" }   | 409 if the GPU is busy
 
+POST /script          { "theme": "...", "minutes": 10,
+                        "context": "the user's own words", "out": "script.txt" }
+        → 202 { "job": "script_<ts>_<rand>" }  | 409 if the GPU is busy
+        → 400 if the duration is not a number in 0 < minutes ≤ 240,
+              or the context is not a string, or it is over 20000 chars
+        → the @@RESULT carries { script, chars, minutes, sections,
+              memory, reference, elapsed_s, brief, outline }
+
+POST /script/read     { "path": "script.txt" }
+        → { "path", "text", "bytes" }   | 400 if missing or outside the root
+
 POST /generate        { "script": "...", "reference": "..." }
         → 202 { "job": "gen_<ts>_<rand>" }     | 409 if the GPU is busy
         → 400 if the script or reference is missing/unusable
@@ -395,8 +406,35 @@ consumer then applies a sigmoid to something that is already a probability. So
 | `memory.py` | G's memory layer: `MemoryLayer`, write → buffer → read |
 | `generator.py` | G over `llama-server`'s OpenAI-compatible chat endpoint |
 | `discriminator.py` | D over `llama-server`'s `/v1/rerank` endpoint |
+| `intake.py` | freeform context → brief → outline (the phase before generation) |
 | `pipeline.py` | the loop: memory read → generate → lint → score → revise → memory write |
-| `selftest_chains.py` | 58 offline checks + an optional live run against a served G |
+| `selftest_chains.py` | 318 offline checks + an optional live run against a served G |
+
+**The intake phase is the first thing that happens, and it is optional.** The pipeline used to
+take a theme and a duration and go straight to generating sections from fixed briefs, so the
+user's own material could only ever reach the model as one theme line. The intake turns
+freeform context into a *brief* (scene, opening image, closing image, tone, prohibitions) and
+then into an *outline* (one instruction per section), and the outline's briefs replace the
+static ones.
+
+It has two layers on purpose. The deterministic layer parses the context by rule and never
+fails. The model layer is one call to G — it is the only layer that can read "the smell of wet
+earth after rain" and know it is an *image* rather than a topic. **The model layer is never a
+dependency**: when it fails, the run continues with the deterministic brief, because an intake
+phase that can take the pipeline down is worse than no intake phase at all.
+
+**The outline changes the WORDS, not the arithmetic.** The section count, the character budgets
+and the paragraph counts are still decided by the duration alone, in `ScriptPipeline.plan`. That
+split is what makes the feature safe to add: the length calibration in this repo is measured,
+delicate and heavily tested, and a feature that quietly altered the budgets would break the
+duration guarantee without breaking a single other test. There is a test that compares the
+plan with and without an outline at twelve durations and asserts the budgets are identical.
+
+The outline's middle briefs are matched to the planner's middle **positionally**, not by phase
+name: the first journey and the second journey are different instructions, so they cannot be
+looked up by phase. An outline that does not match the planner's shape is ignored whole, rather
+than half-applied — a half-applied outline would give one section the user's words and the
+next section the default, which is worse than either on its own.
 
 G and D run as **two separate `llama-server` processes on two ports** (8080 and 8081),
 because they are different architectures and llama.cpp exposes different endpoints for them.

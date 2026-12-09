@@ -3,13 +3,36 @@
 Hypno Maker - Chatterbox TTS session builder
 Single-file app: reference management, script editor, linter, generation, MP3 export.
 Requires: chatterbox-tts, torch, torchaudio, pyloudnorm, ffmpeg on PATH.
+
+IT ALSO WRITES SCRIPTS NOW
+--------------------------
+The GUI used to edit a script that already existed. It could not MAKE one,
+which meant the whole chain -- G, the lint gate, D, the memory -- was
+unreachable from the app that was supposed to use it.
+
+So there is a second path here: the "WRITE SCRIPT" button asks the
+Sammonic sidecar to run the pipeline, and the sidecar owns the GPU lease,
+the llama-server and the child process. This GUI only asks and watches; it
+never loads a model for the script job.
+
+THE GPU IS EXCLUSIVE
+--------------------
+The script job (llama-server, ~3 GB) and the TTS render (Chatterbox, ~2.5
+GB) cannot both be resident on a 6 GB card. The two buttons are therefore
+mutually exclusive while one of them is running. That is not politeness --
+it is the difference between a render and an out-of-memory crash.
 """
 
+import json
 import os
 import re
 import queue
-import threading
 import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
@@ -18,6 +41,11 @@ SCRIPT_FILE = os.path.join(APP_DIR, "script.txt")
 REF_FILE = os.path.join(APP_DIR, "reference_audio.wav")
 OUT_WAV = os.path.join(APP_DIR, "output.wav")
 OUT_MP3 = os.path.join(APP_DIR, "output.mp3")
+SIDECAR_LOG = os.path.join(APP_DIR, "sidecar.log")
+
+# The sidecar's origin. Loopback only: the sidecar has no auth and owns
+# the GPU lease, so it must not be reachable from the network.
+API_ORIGIN = os.environ.get("SAMMONIC_API", "http://127.0.0.1:8765")
 
 SILENCE_BETWEEN_PARAS = 0.35
 TARGET_LUFS = -23.0
@@ -165,15 +193,196 @@ def run_generation(msg_queue, script_text, ref_path):
         msg_queue.put(("log", f"ERROR: {e}"))
 
 
+# ------------------------------------------------------- the sidecar client
+def api_call(path, payload=None, timeout=30.0):
+    """Call the sidecar. Returns (status, body).
+
+    A ConnectionError is raised when the sidecar cannot be reached at
+    all, because "the sidecar is not running" and "the sidecar refused
+    the job" are different problems and the user needs to be told which
+    one it is.
+    """
+    url = API_ORIGIN + path
+    data = None
+    headers = {"Accept": "application/json"}
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        method = "POST"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, _json_or(raw, {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        return exc.code, _json_or(raw, {"error": raw.strip() or str(exc.reason)})
+    except urllib.error.URLError as exc:
+        raise ConnectionError(
+            f"cannot reach the Sammonic sidecar at {API_ORIGIN} "
+            f"({exc.reason}) -- start it with: python AI/sidecar_server.py"
+        ) from exc
+    except OSError as exc:
+        raise ConnectionError(
+            f"cannot reach the Sammonic sidecar at {API_ORIGIN} ({exc})"
+        ) from exc
+
+
+def _json_or(raw, fallback):
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return fallback
+    return parsed if isinstance(parsed, type(fallback)) else fallback
+
+
+def sidecar_alive(timeout=2.0):
+    """True when the sidecar answers /health."""
+    try:
+        status, _ = api_call("/health", timeout=timeout)
+        return status == 200
+    except ConnectionError:
+        return False
+
+
+def start_sidecar():
+    """Start the sidecar as a detached child. Returns True if it came up.
+
+    The sidecar is a long-lived service that owns the GPU lease, so it is
+    NOT killed when this GUI closes: a render in progress must survive a
+    window being closed.
+    """
+    script = os.path.join(APP_DIR, "AI", "sidecar_server.py")
+    if not os.path.exists(script):
+        raise FileNotFoundError(f"sidecar not found: {script}")
+
+    log = open(SIDECAR_LOG, "ab")
+    try:
+        subprocess.Popen(
+            [sys.executable, script],
+            cwd=APP_DIR,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    finally:
+        log.close()
+
+    for _ in range(40):
+        if sidecar_alive():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+# ------------------------------------------------------ the script job
+def run_script_job(msg_queue, theme, minutes, context, poll=1.5):
+    """Ask the sidecar to write a script and follow it to the end.
+
+    The sidecar owns the GPU lease, the llama-server and the child process.
+    This thread only asks and watches; it never loads a model.
+
+    Messages sent on the queue:
+        ("log", text)             a line of the job's log
+        ("script_prog", i, total) a section was finished
+        ("script_stage", text)    a stage change (e.g. reading the brief)
+        ("script_done", path, chars, minutes)
+        ("script_error", text)
+    """
+    try:
+        status, body = api_call("/script", {
+            "theme": theme,
+            "minutes": minutes,
+            "context": context,
+            "out": os.path.basename(SCRIPT_FILE),
+        })
+    except ConnectionError as exc:
+        msg_queue.put(("log", f"ERROR: {exc}"))
+        msg_queue.put(("script_error", str(exc)))
+        return
+
+    if status != 202:
+        message = body.get("error") or f"the sidecar answered HTTP {status}"
+        msg_queue.put(("log", f"ERROR: {message}"))
+        msg_queue.put(("script_error", str(message)))
+        return
+
+    job_id = body.get("job", "?")
+    msg_queue.put(("log", f"Script job {job_id} started ({minutes:g} min)"))
+
+    last_line = None
+    while True:
+        time.sleep(poll)
+        try:
+            status, snap = api_call(f"/status/{job_id}")
+        except ConnectionError as exc:
+            msg_queue.put(("log", f"ERROR: {exc}"))
+            msg_queue.put(("script_error", str(exc)))
+            return
+
+        if status != 200:
+            message = snap.get("error") or f"the sidecar answered HTTP {status}"
+            msg_queue.put(("log", f"ERROR: {message}"))
+            msg_queue.put(("script_error", str(message)))
+            return
+
+        # The log tail is a bounded deque, so it scrolls. Printing the
+        # lines after the last one we saw is how the tail is followed
+        # without printing the same line twice.
+        tail = snap.get("log_tail") or []
+        if last_line is not None and last_line in tail:
+            index = len(tail) - 1 - tail[::-1].index(last_line)
+            fresh = tail[index + 1:]
+        elif last_line is None:
+            fresh = list(tail)
+        else:
+            fresh = list(tail)
+        for line in fresh:
+            msg_queue.put(("log", line))
+        if tail:
+            last_line = tail[-1]
+
+        progress = snap.get("progress") or {}
+        if progress.get("stage") == "intake":
+            msg_queue.put(("script_stage", "reading the brief..."))
+        i, total = progress.get("i"), progress.get("total")
+        if isinstance(i, int) and isinstance(total, int) and total:
+            msg_queue.put(("script_prog", i, total))
+
+        state = snap.get("state")
+        if state in ("done", "error", "cancelled"):
+            break
+
+    if state != "done":
+        message = snap.get("error") or f"the job {state}"
+        msg_queue.put(("log", f"ERROR: {message}"))
+        msg_queue.put(("script_error", str(message)))
+        return
+
+    result = snap.get("result") or {}
+    path = result.get("script") or SCRIPT_FILE
+    chars = result.get("chars") or 0
+    minutes_out = result.get("minutes") or 0.0
+    msg_queue.put(("log", f"Script written: {path} ({chars} chars, "
+                          f"{minutes_out:.2f} min of speech)"))
+    msg_queue.put(("script_done", path, chars, minutes_out))
+
+
 # ------------------------------------------------------------------- GUI
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Hypno Maker - Chatterbox TTS Session Builder")
-        self.geometry("860x780")
-        self.minsize(700, 600)
+        self.geometry("860x980")
+        self.minsize(700, 760)
         self.msg_queue = queue.Queue()
         self.worker = None
+        # The script job runs on the GPU too, so it is tracked separately
+        # from the render -- but the two are mutually exclusive.
+        self.script_worker = None
         self._build_ui()
         self.after(100, self._poll_queue)
 
@@ -189,6 +398,47 @@ class App(tk.Tk):
         self.ref_label.pack(side="left", padx=6)
         self.ref_dur = ttk.Label(ref_frame, text="duration: -")
         self.ref_dur.pack(side="right", padx=6)
+
+        # Write-the-script row: the intake phase and the pipeline.
+        self.write_frame = ttk.LabelFrame(
+            self, text="Write a script (your words -> brief -> outline -> script)")
+        self.write_frame.pack(fill="x", **pad)
+
+        self.context_text = scrolledtext.ScrolledText(
+            self.write_frame, height=4, wrap="word", font=("Consolas", 10))
+        self.context_text.pack(fill="x", padx=6, pady=(6, 2))
+        self.context_text.insert(
+            "1.0",
+            "A quiet harbour at dawn. The smell of salt on wet stone, the "
+            "creak of rope on a mooring post. No counting. Slow and warm.")
+
+        write_row = ttk.Frame(self.write_frame)
+        write_row.pack(fill="x", padx=6, pady=(4, 2))
+
+        ttk.Label(write_row, text="theme").pack(side="left")
+        self.theme_var = tk.StringVar(value="a lighthouse at dusk, with a slow sea")
+        ttk.Entry(write_row, textvariable=self.theme_var, width=34).pack(
+            side="left", padx=4)
+
+        ttk.Label(write_row, text="minutes").pack(side="left", padx=(8, 0))
+        self.minutes_var = tk.StringVar(value="10")
+        ttk.Entry(write_row, textvariable=self.minutes_var, width=5).pack(
+            side="left", padx=4)
+
+        self.write_btn = ttk.Button(write_row, text="WRITE SCRIPT",
+                                    command=self._write_script)
+        self.write_btn.pack(side="left", padx=8)
+
+        self.sidecar_btn = ttk.Button(write_row, text="Start sidecar",
+                                      command=self._start_sidecar)
+        self.sidecar_btn.pack(side="left")
+
+        self.write_status = ttk.Label(self.write_frame, text="idle")
+        self.write_status.pack(side="left", padx=6, pady=(0, 6))
+
+        self.write_progress = ttk.Progressbar(self.write_frame, mode="determinate",
+                                               maximum=100)
+        self.write_progress.pack(fill="x", padx=6, pady=(0, 6))
 
         # Script editor
         script_frame = ttk.LabelFrame(self, text="Script (blank line = pause/new chunk)")
@@ -248,12 +498,12 @@ class App(tk.Tk):
             flag = "OK" if dur >= 10 else "TOO SHORT (need 10s+)"
             self.ref_dur.config(text=f"duration: {dur:.1f}s  {flag}")
 
-    def _load_script(self):
-        if os.path.exists(SCRIPT_FILE):
-            with open(SCRIPT_FILE, encoding="utf-8") as f:
+    def _load_script(self, path=SCRIPT_FILE):
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
                 self.text.delete("1.0", "end")
                 self.text.insert("1.0", f.read())
-            self._log(f"Loaded {SCRIPT_FILE}")
+            self._log(f"Loaded {path}")
 
     def _save_script(self):
         with open(SCRIPT_FILE, "w", encoding="utf-8") as f:
@@ -278,6 +528,15 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             messagebox.showwarning("Busy", "Generation already running.")
             return
+        # The TTS render and the script job both want the card. Chatterbox
+        # and llama-server together are ~5.5 GB of weights, and the card
+        # has 6. One of them has to wait.
+        if self.script_worker and self.script_worker.is_alive():
+            messagebox.showwarning(
+                "GPU busy",
+                "A script job is running and it owns the GPU.\n"
+                "Wait for it to finish before rendering audio.")
+            return
         self._save_script()
         ref = getattr(self, "ref_path", REF_FILE)
         if not os.path.exists(ref):
@@ -289,6 +548,59 @@ class App(tk.Tk):
         self.worker = threading.Thread(
             target=run_generation, args=(self.msg_queue, text, ref), daemon=True)
         self.worker.start()
+
+    # ---- the script job ----
+    def _start_sidecar(self):
+        """Start the sidecar, then report whether it came up."""
+        self.sidecar_btn.config(state="disabled")
+        self.write_status.config(text="starting the sidecar...")
+        self.update_idletasks()
+
+        def worker():
+            try:
+                ok = start_sidecar()
+                msg = (f"the sidecar is up at {API_ORIGIN}" if ok else
+                       f"the sidecar did not come up -- see {SIDECAR_LOG}")
+            except Exception as exc:
+                msg = f"could not start the sidecar: {exc}"
+            self.msg_queue.put(("sidecar", msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _write_script(self):
+        if self.script_worker and self.script_worker.is_alive():
+            messagebox.showwarning("Busy", "A script job is already running.")
+            return
+        # Same rule as _generate, from the other side: the render owns
+        # the card too.
+        if self.worker and self.worker.is_alive():
+            messagebox.showwarning(
+                "GPU busy",
+                "An audio render is running and it owns the GPU.\n"
+                "Wait for it to finish before writing a script.")
+            return
+
+        try:
+            minutes = float(self.minutes_var.get())
+        except ValueError:
+            messagebox.showerror("Bad duration", "'minutes' must be a number.")
+            return
+        if minutes <= 0 or minutes > 240:
+            messagebox.showerror("Bad duration",
+                                 "'minutes' must be between 1 and 240.")
+            return
+
+        context = self.context_text.get("1.0", "end-1c").strip()
+        theme = self.theme_var.get().strip()
+
+        self.write_btn.config(state="disabled")
+        self.write_progress["value"] = 0
+        self.write_status.config(text="starting...")
+        self.script_worker = threading.Thread(
+            target=run_script_job,
+            args=(self.msg_queue, theme, minutes, context),
+            daemon=True)
+        self.script_worker.start()
 
     # ---- queue ----
     def _poll_queue(self):
@@ -305,6 +617,27 @@ class App(tk.Tk):
                         self.gen_btn.config(state="normal")
                         self.eta_label.config(text="complete")
                         self._refresh_output()
+                elif kind == "script_prog":
+                    done, total = rest
+                    self.write_progress["value"] = done / total * 100
+                    self.write_status.config(text=f"section {done}/{total}")
+                elif kind == "script_stage":
+                    self.write_status.config(text=rest[0])
+                elif kind == "script_done":
+                    path, chars, minutes = rest
+                    self.write_progress["value"] = 100
+                    self.write_status.config(
+                        text=f"done — {chars} chars, {minutes:.1f} min")
+                    self.write_btn.config(state="normal")
+                    self._load_script(path)
+                elif kind == "script_error":
+                    self.write_status.config(text="failed")
+                    self.write_btn.config(state="normal")
+                    messagebox.showerror("Script job", rest[0])
+                elif kind == "sidecar":
+                    self.sidecar_btn.config(state="normal")
+                    self.write_status.config(text=rest[0])
+                    self._log(rest[0])
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)

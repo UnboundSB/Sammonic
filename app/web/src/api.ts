@@ -141,6 +141,21 @@ export interface JobProgress {
   chars?: number;
   /** Seconds spent on the current chunk (generate). */
   secs?: number;
+  /**
+   * Which part of a multi-stage job this heartbeat is about (script).
+   *
+   * The script pipeline has two stages: "intake" (reading the user's
+   * context into a brief) and "script" (writing the sections). The intake
+   * heartbeat carries no counters, so a panel that shows a fraction must
+   * look at this rather than assume the job is stuck.
+   */
+  stage?: string;
+  /** How many attempts the section took (script). */
+  attempts?: number;
+  /** Whether the section passed the gate (script). */
+  accepted?: boolean;
+  /** The gate's score, when a discriminator is wired in (script). */
+  score?: number | null;
 }
 
 /** `@@RESULT {...}` of a finished dataset build. */
@@ -159,12 +174,61 @@ export interface GenerateResult {
   duration: number;
 }
 
+/** One section of the outline the intake phase produced. */
+export interface ScriptOutlineEntry {
+  /** "induction", "deepening", "journey", "suggestion" or "close". */
+  phase: string;
+  /** The instruction the model is given for this section. */
+  brief: string;
+}
+
+/**
+ * The structured brief the intake phase produced from the user's context.
+ *
+ * It is shown in the UI because a script whose intake is invisible is a
+ * script whose failures are undebuggable: when the output is wrong, the
+ * first question is always "what did the brief actually say?".
+ */
+export interface ScriptBrief {
+  context: string;
+  theme: string;
+  minutes: number;
+  scene: string;
+  opening_image: string;
+  closing_image: string;
+  tone: string;
+  /** Things the listener must never hear. */
+  avoid: string[];
+  opening_brief: string;
+  middle_briefs: string[];
+  closing_brief: string;
+  /** "context" (deterministic), "model", or "fallback". */
+  source: string;
+  /** What the intake decided, and why. */
+  notes: string[];
+}
+
+/** `@@RESULT {...}` of a finished script job. */
+export interface ScriptResult {
+  /** Repo-relative path the script was written to. */
+  script: string;
+  chars: number;
+  /** Minutes of speech actually produced. */
+  minutes: number;
+  sections: number;
+  memory: Record<string, unknown>;
+  reference: Record<string, unknown>;
+  elapsed_s: number;
+  brief: ScriptBrief | null;
+  outline: ScriptOutlineEntry[] | null;
+}
+
 /**
  * `@@RESULT {...}` of a finished job. Train results are not yet shaped by any
  * producer (the trainer does not exist yet), so the known keys are optional and
  * unknown keys are simply not typed rather than forced through `any`.
  */
-export type JobResult = DatasetResult | GenerateResult;
+export type JobResult = DatasetResult | GenerateResult | ScriptResult;
 
 export interface JobStatus {
   id: string;
@@ -176,7 +240,15 @@ export interface JobStatus {
   elapsed_s: number | null;
   log_tail: string[];
   result: JobResult | null;
-  meta: Record<string, string>;
+  /**
+   * The job's own metadata, as the route that started it recorded it.
+   *
+   * Loosened from `Record<string, string>` because the values are not all
+   * strings: a script job's meta carries a numeric `minutes` and a boolean
+   * `render`. Typing it as strings would be a lie the compiler could not
+   * catch, because the JSON arrives untyped anyway.
+   */
+  meta: Record<string, unknown>;
   /** 0..1, computed by the sidecar from i/total or step/total_steps. */
   progress_fraction: number | null;
 }
@@ -195,6 +267,21 @@ export interface GenerateStart {
   job: string;
   script: string;
   reference: string;
+}
+
+export interface ScriptStart {
+  job: string;
+  theme: string;
+  minutes: number;
+  context: string;
+  out: string;
+  render: boolean;
+}
+
+export interface ScriptReadResult {
+  path: string;
+  text: string;
+  bytes: number;
 }
 
 export interface JobSummary {
@@ -242,6 +329,33 @@ export function generate(
   if (script && script.trim().length > 0) body.script = script.trim();
   if (reference && reference.trim().length > 0) body.reference = reference.trim();
   return request<GenerateStart>("/generate", body);
+}
+
+/**
+ * POST /script — starts a SCRIPT job: the user's context goes through the
+ * intake phase and becomes the outline the sections are written from.
+ *
+ * The job takes the GPU lease (it starts llama-server), so it answers 409
+ * when training or a render already holds the card. The context is optional:
+ * with none, the pipeline uses its static briefs exactly as it always did.
+ */
+export function scriptStart(
+  theme?: string,
+  minutes?: number,
+  context?: string,
+  out?: string,
+): Promise<ScriptStart> {
+  const body: { theme?: string; minutes?: number; context?: string; out?: string } = {};
+  if (theme && theme.trim().length > 0) body.theme = theme.trim();
+  if (typeof minutes === "number" && Number.isFinite(minutes)) body.minutes = minutes;
+  if (context && context.trim().length > 0) body.context = context;
+  if (out && out.trim().length > 0) body.out = out.trim();
+  return request<ScriptStart>("/script", body);
+}
+
+/** POST /script/read — reads a script file so the editor can open it. */
+export function scriptRead(path: string): Promise<ScriptReadResult> {
+  return request<ScriptReadResult>("/script/read", { path });
 }
 
 /** GET /status/:id — one snapshot of a job. */

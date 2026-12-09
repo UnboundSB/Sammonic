@@ -39,8 +39,30 @@ anywhere.
 
 ### 4. Session builder GUI (`hypno_maker.py`)
 Tkinter front-end: reference-audio manager with duration validation, script
-editor, one-click lint, threaded generation with per-chunk progress. This is
-the interim UI; the Lit frontend below is the real one.
+editor, one-click lint, threaded generation with per-chunk progress. It also
+**writes scripts now**: a "WRITE SCRIPT" panel takes your own words, sends them
+to the sidecar's intake phase, and follows the job to the finished script.
+This is the interim UI; the Lit frontend below is the real one.
+
+### 4b. Intake phase (`AI/chains/intake.py`)
+Turns freeform context into a structured brief and an outline:
+
+```
+your words -> brief (scene, opening image, closing image, tone, prohibitions)
+           -> outline (one instruction per section)
+           -> the section briefs the pipeline writes from
+```
+
+Two layers. The deterministic one parses the context by rule — the duration
+("about twenty minutes"), the prohibitions ("no counting"), the tone, the
+scene — and never fails. The model layer is one call to G that finds the
+images in what you wrote. **The model layer is never a dependency:** if it
+fails, the run continues with the deterministic brief.
+
+The outline replaces the *words* in the section briefs and nothing else. The
+number of sections, their character budgets and their paragraph counts still
+come from the duration alone — that calibration is measured and heavily
+tested, and there is a test that says the outline changes it by nothing.
 
 ### 5. Piece-table editing core (`app/cpp/`)
 Append-only-buffer piece table in C++ with a C ABI, for O(log n) edits on
@@ -68,6 +90,8 @@ sitting in a queue the caller cannot see.
 | `POST /lint` | format gate (in-process, pure stdlib) |
 | `POST /dataset/build` | rebuild the SFT JSONL |
 | `POST /train` | start a QLoRA run |
+| `POST /script` | write a script: context → intake → outline → G → lint → memory |
+| `POST /script/read` | read a script file so the editor can open it |
 | `POST /generate` | render a session to MP3 |
 | `POST /edit/open` … `/edit/close` | editing against the C++ core |
 | `GET /status/:id`, `POST /job/:id/cancel`, `GET /jobs` | job control |
@@ -78,8 +102,9 @@ addon. **All offsets are byte offsets**, and the header's "chars" wording is
 misleading — the engine is byte-correct, as its UTF-8 tests prove.
 
 ### 7. Frontend (`app/web/`)
-Lit 3 + Vite, five panels (script editor bound to the piece table, lint,
-dataset, train, generate). One origin: it talks only to the sidecar.
+Lit 3 + Vite, six panels (script editor bound to the piece table, script
+writer, lint, dataset, train, generate). One origin: it talks only to the
+sidecar.
 
 ```
 cd app/web && npm install && npm run dev
@@ -219,9 +244,18 @@ against `ffprobe`. It writes to `AI/logs/`, never the project's `output.mp3`.
 ## Status
 
 Working and verified: TTS pipeline, linter, dataset builder, piece-table core
-and ABI, ctypes bridge, sidecar service, and the Lit frontend. A full session has
-been rendered end to end *through* the sidecar, so every layer between a
-click and an MP3 has been executed at least once.
+and ABI, ctypes bridge, sidecar service, the intake phase, and the Lit
+frontend. A full session has been rendered end to end *through* the sidecar, so
+every layer between a click and an MP3 has been executed at least once.
+
+The intake phase is verified offline (318 chain checks, including the
+guarantee that an outline changes no budget) and through the sidecar's
+validation paths (20 checks). Its **live** model layer — the one call to G
+that finds the images in your words — has not been run against a served G
+yet: that needs the card, and it was written while the machine was low on
+RAM. Run `python AI/chains/selftest_chains.py --live` (or
+`python AI/selftest_sidecar.py` with `SAMMONIC_TEST_SCRIPT=1`) when there is
+room for it.
 
 Still open: a real QLoRA run (needs `peft`, `bitsandbytes`, `accelerate`), enough
 scripts to clear the 30-script training gate, browser automation for the frontend,

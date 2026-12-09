@@ -25,7 +25,7 @@ import type {
 } from "./api";
 
 /** Busy flags are per panel, not global: only the acting panel blocks. */
-export type PanelName = "editor" | "lint" | "dataset" | "train" | "generate";
+export type PanelName = "editor" | "lint" | "dataset" | "train" | "generate" | "script";
 
 export interface BusyFlags {
   editor: boolean;
@@ -33,6 +33,7 @@ export interface BusyFlags {
   dataset: boolean;
   train: boolean;
   generate: boolean;
+  script: boolean;
 }
 
 /** A script handed from the editor to the generate panel. */
@@ -43,6 +44,20 @@ export interface ScriptHandoff {
   text: string;
   /** UTF-8 byte length of `text`, as the sidecar counts it. */
   bytes: number;
+}
+
+/**
+ * A request to seed the editor with a different document.
+ *
+ * The editor's document lives in the sidecar's piece table, so replacing
+ * it is not a matter of setting a property — the session has to be
+ * re-opened. The nonce is what makes the request one-shot: the editor
+ * applies the seed once and clears it, so a later unrelated store change
+ * cannot re-open the session behind the user's back.
+ */
+export interface EditorSeed {
+  text: string;
+  nonce: number;
 }
 
 export interface AppNotice {
@@ -75,6 +90,19 @@ export interface AppState {
   referencePath: string;
   /** Set when the editor hands its document to the generate panel. */
   handoff: ScriptHandoff | null;
+  /**
+   * The user's own words for the next script. The intake phase turns this
+   * into the brief and the outline, so it is the panel's main input.
+   */
+  scriptContext: string;
+  /** A one-line theme, used when there is no context to read a scene from. */
+  scriptTheme: string;
+  /** The requested length in minutes. */
+  scriptMinutes: number;
+  /** Where the script job writes its output. */
+  scriptOut: string;
+  /** A pending request to re-seed the editor with a different document. */
+  editorSeed: EditorSeed | null;
   busy: BusyFlags;
   notice: AppNotice | null;
 }
@@ -84,6 +112,7 @@ const KIND_TO_PANEL: Record<string, PanelName> = {
   dataset: "dataset",
   train: "train",
   generate: "generate",
+  script: "script",
 };
 
 export function panelForKind(kind: string): PanelName | null {
@@ -102,12 +131,18 @@ function initialState(): AppState {
     scriptPath: "script.txt",
     referencePath: "reference_audio.wav",
     handoff: null,
+    scriptContext: "",
+    scriptTheme: "a lighthouse at dusk, with a slow sea",
+    scriptMinutes: 10,
+    scriptOut: "script.txt",
+    editorSeed: null,
     busy: {
       editor: true, // the editor opens its piece-table session on connect
       lint: false,
       dataset: false,
       train: false,
       generate: false,
+      script: false,
     },
     notice: null,
   };
@@ -170,6 +205,44 @@ export const store = {
 
   setHandoff(handoff: ScriptHandoff | null): void {
     update({ handoff });
+  },
+
+  setScriptContext(text: string): void {
+    if (state.scriptContext === text) return;
+    update({ scriptContext: text });
+  },
+
+  setScriptTheme(theme: string): void {
+    if (state.scriptTheme === theme) return;
+    update({ scriptTheme: theme });
+  },
+
+  setScriptMinutes(minutes: number): void {
+    if (state.scriptMinutes === minutes) return;
+    update({ scriptMinutes: minutes });
+  },
+
+  setScriptOut(path: string): void {
+    if (state.scriptOut === path) return;
+    update({ scriptOut: path });
+  },
+
+  /**
+   * Asks the editor to open a different document.
+   *
+   * The nonce changes on every request so the editor can tell "a new
+   * seed" from "the same seed again" — without it, re-requesting the
+   * same text would still re-open the session and throw away the user's
+   * cursor and undo history for nothing.
+   */
+  requestEditorSeed(text: string): void {
+    update({ editorSeed: { text, nonce: (state.editorSeed?.nonce ?? 0) + 1 } });
+  },
+
+  /** Clears the pending editor seed once it has been applied. */
+  clearEditorSeed(): void {
+    if (state.editorSeed === null) return;
+    update({ editorSeed: null });
   },
 
   /**

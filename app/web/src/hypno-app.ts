@@ -21,6 +21,7 @@ import "./lint-panel";
 import "./dataset-panel";
 import "./train-panel";
 import "./generate-panel";
+import "./script-panel";
 
 import * as api from "./api";
 import { store, panelForKind } from "./state";
@@ -185,6 +186,7 @@ export class HypnoApp extends LitElement {
       </header>
       <main>
         <script-editor></script-editor>
+        <script-panel></script-panel>
         <lint-panel></lint-panel>
         <dataset-panel></dataset-panel>
         <train-panel></train-panel>
