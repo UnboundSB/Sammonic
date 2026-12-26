@@ -99,7 +99,12 @@ from typing import Dict, Iterable, List, Optional, Sequence
 # dataset builder because THAT is where the training prompt is built,
 # and the two MUST agree: the model has to be served the shape it was
 # trained on. See build_dataset.tail_of.
-from AI.datapipeline.build_dataset import CONTEXT_CHARS, tail_of
+from AI.datapipeline.build_dataset import (
+    CONTEXT_CHARS,
+    MID_MEMORY_SECTIONS,
+    mid_memory_block,
+    tail_of,
+)
 
 # Memory item kinds. The kind drives both the compression prompt and the
 # priority defaults below.
@@ -373,6 +378,89 @@ class ReferenceMemory:
         return (f"ReferenceMemory({state}, "
                 f"{self._dumps} dumps, {self._clears} clears, "
                 f"max_chars={self.max_chars})")
+
+
+# =============================================================================
+# MID MEMORY -- the continuity window (the middle tier)
+# =============================================================================
+class MidMemory:
+    """The last k accepted sections, verbatim, with relevance selection.
+
+    THE THREE TIERS
+    ---------------
+    local   ReferenceMemory   one section's tail, handed over once
+    mid     MidMemory (this)  last k sections, verbatim; only relevant
+                              sentences from the earlier ones are shown
+    long    MemoryLayer       compressed [kind] statements, whole session
+
+    Why a middle tier: the local anchor guarantees section n continues
+    section n-1, but it forgets everything before that on the next dump.
+    The compressed layer remembers for the whole session but is lossy --
+    a place, a name or a metaphor can come back paraphrased. The mid tier
+    keeps a short ROLLING window of raw section text and, when building
+    the next prompt, keeps only the sentences from the earlier sections
+    that share content words / named entities with the most recent
+    section. That preserves entities in their exact wording and keeps the
+    prompt lean instead of re-injecting the whole window.
+
+    THE SELECTION IS NOT IMPLEMENTED HERE. It lives in
+    AI/datapipeline/build_dataset.py:mid_memory_block, the same function
+    the dataset builder calls, because train/serve prompt parity is a
+    correctness requirement: the model has to be served the shape it was
+    trained on.
+    """
+
+    def __init__(self, capacity: int = MID_MEMORY_SECTIONS):
+        self.capacity = max(1, int(capacity))
+        self._sections: List[str] = []
+        self._pushes = 0
+        self._renders = 0
+
+    def push(self, text: str) -> None:
+        """Remember an ACCEPTED section, dropping the oldest past capacity."""
+        text = (text or "").strip()
+        if not text:
+            return
+        self._sections.append(text)
+        self._pushes += 1
+        if len(self._sections) > self.capacity:
+            self._sections = self._sections[-self.capacity:]
+
+    def render(self) -> str:
+        """The mid-memory block for the next section's prompt."""
+        self._renders += 1
+        if len(self._sections) < 2:
+            return ""
+        return mid_memory_block(self._sections, len(self._sections),
+                                k=self.capacity)
+
+    def clear_all(self) -> None:
+        """Forget the window. Used at the start of a run."""
+        self._sections = []
+
+    @property
+    def sections(self) -> List[str]:
+        return list(self._sections)
+
+    def __len__(self) -> int:
+        return len(self._sections)
+
+    def snapshot(self) -> Dict:
+        rendered = (mid_memory_block(self._sections, len(self._sections),
+                                     k=self.capacity)
+                    if len(self._sections) >= 2 else "")
+        return {
+            "capacity": self.capacity,
+            "sections": len(self._sections),
+            "pushes": self._pushes,
+            "renders": self._renders,
+            "chars": sum(len(s) for s in self._sections),
+            "rendered_chars": len(rendered),
+        }
+
+    def __repr__(self) -> str:
+        return (f"MidMemory({len(self._sections)}/{self.capacity} sections, "
+                f"{sum(len(s) for s in self._sections)} chars)")
 
 
 # =============================================================================

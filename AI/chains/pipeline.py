@@ -68,6 +68,7 @@ from AI.chains.generator import (  # noqa: E402
 from AI.chains.memory import (  # noqa: E402
     MEMORY_GRAMMAR,
     MemoryLayer,
+    MidMemory,
     ReferenceMemory,
     parse_memory_entries,
 )
@@ -221,6 +222,8 @@ class ScriptResult:
     # snapshot so a continuity failure can be diagnosed from one log:
     # "what facts did it have" AND "what was it shown".
     reference: Dict = field(default_factory=dict)
+    # The mid-memory (continuity window) snapshot.
+    mid_memory: Dict = field(default_factory=dict)
     stopped_early: bool = False
     stop_reason: str = ""
     # What the pipeline ASKED for, and what it GOT. The ratio is the
@@ -245,6 +248,7 @@ class ScriptResult:
             "stopped_early": self.stopped_early,
             "stop_reason": self.stop_reason,
             "memory": self.memory,
+            "mid_memory": self.mid_memory,
             "reference": self.reference,
         }
 
@@ -256,6 +260,7 @@ class ScriptPipeline:
                  discriminator=None,
                  memory: Optional[MemoryLayer] = None,
                  reference: Optional[ReferenceMemory] = None,
+                 mid_memory: Optional[MidMemory] = None,
                  compress: bool = True,
                  state_file: Optional[str] = None):
         self.generator = generator
@@ -264,6 +269,9 @@ class ScriptPipeline:
         # The local-continuity tier. The VERBATIM previous section, with
         # a dump/clear lifecycle. See AI/chains/memory.py:ReferenceMemory.
         self.reference = reference if reference is not None else ReferenceMemory()
+        # The mid-continuity tier: the last k accepted sections, verbatim,
+        # with only the relevant earlier sentences shown. See MidMemory.
+        self.mid_memory = mid_memory if mid_memory is not None else MidMemory()
         self.compress = compress
         self.state_file = state_file
 
@@ -402,16 +410,19 @@ class ScriptPipeline:
         return self.discriminator.score_pair(prior, candidate)
 
     def _generate_one(self, req: ScriptRequest, plan: Dict,
-                      reference: str) -> SectionResult:
+                      reference: str,
+                      recent_block: str = "") -> SectionResult:
         """Generate one section, with the lint gate and the D gate.
 
         `reference` is the local-continuity block: the bounded tail of
         the previous accepted section, already handed over by
-        ReferenceMemory.clear(). It is read ONCE here and then reused
-        for every attempt, because a revision is the same generation
-        with a complaint appended -- it must see the same context the
-        first attempt saw, or the model is being asked to fix a draft
-        from a different scene.
+        ReferenceMemory.clear(). `recent_block` is the mid-memory block
+        (selected sentences from the earlier sections of the window).
+        Both are read ONCE here and then reused for every attempt,
+        because a revision is the same generation with a complaint
+        appended -- it must see the same context the first attempt saw,
+        or the model is being asked to fix a draft from a different
+        scene.
         """
         sreq = SectionRequest(index=plan["index"], brief=plan["brief"],
                                budget_chars=plan["budget_chars"],
@@ -427,7 +438,7 @@ class ScriptPipeline:
         for attempt in range(1, req.max_attempts + 1):
             result = self.generator.generate_section(
                 sreq, prior_tail=reference, max_attempts=1,
-                feedback=feedback)
+                feedback=feedback, recent_block=recent_block)
             text = result.text
             problems = result.problems
             blocking = [p for p in problems
@@ -534,6 +545,7 @@ class ScriptPipeline:
 
         self.memory.clear()
         self.reference.clear_all()
+        self.mid_memory.clear_all()
         accepted_texts: List[str] = []
         # What is LEFT of the budget, in characters. It is recomputed
         # from the ACTUAL text produced, not from the plan, because the
@@ -613,7 +625,13 @@ class ScriptPipeline:
             # revision -- would generate with no continuity at all.
             reference = self.reference.clear()
 
-            section = self._generate_one(req, plan, reference)
+            # ---- MID: relevant sentences from the earlier window -----
+            # Rendered once per section, like the reference: a revision
+            # must see the same context the first attempt saw.
+            recent_block = self.mid_memory.render()
+
+            section = self._generate_one(req, plan, reference,
+                                         recent_block)
 
             if not section.text.strip():
                 result.stopped_early = True
@@ -644,6 +662,11 @@ class ScriptPipeline:
             # rather than the best-attempt text is what keeps the
             # reference and the script from diverging.
             self.reference.dump(section.text, section_index=plan["index"])
+            # The mid tier keeps a rolling window of accepted sections.
+            # Pushed here, after acceptance, for the same reason the
+            # reference is dumped here: what actually went into the script
+            # is what later sections must stay continuous with.
+            self.mid_memory.push(section.text)
 
             for entry in self._compress(section.text, plan["index"]):
                 try:
@@ -661,6 +684,7 @@ class ScriptPipeline:
         result.hit_rate = (produced_total / result.requested_chars
                            if result.requested_chars else 0.0)
         result.memory = self.memory.snapshot()
+        result.mid_memory = self.mid_memory.snapshot()
         result.reference = self.reference.snapshot()
 
         if result.stopped_early:

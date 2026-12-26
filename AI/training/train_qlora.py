@@ -41,7 +41,9 @@ sys.path.insert(0, str(ROOT))
 
 # The linter is imported eagerly but is pure stdlib, so it is safe here and
 # the dry run can use it to audit the dataset before any heavy import.
-from AI.datapipeline.build_dataset import SYSTEM_PROMPT, lint_paragraphs  # noqa: E402
+from AI.datapipeline.build_dataset import (  # noqa: E402
+    SYSTEM_PROMPT, lint_paragraphs, extract_section, validate_memory_block,
+)
 
 # The cross-process GPU lease. A training run holds 2.78 GB of a 6 GB card
 # for hours; without a lease, two runs (or a run and a server) collide and
@@ -184,9 +186,22 @@ def audit_dataset(rows):
             # Shape only. See the docstring.
             samples += 1
             continue
+        if kind == "memory_script":
+            samples += 1
+            mem_problems = validate_memory_block(text)
+            section = extract_section(text)
+            if section is None:
+                problems.append(f"sample {i}: memory_script assistant turn has no <section> block")
+                continue
+            problems.extend(f"sample {i}: {p}" for p in mem_problems)
+            lint = lint_paragraphs(section)
+            hard = [p for p in lint if not p.startswith(("para ", "no sound tags"))]
+            if hard:
+                problems.append(f"sample {i}: section fails the linter: {hard[:3]}")
+            continue
         if kind != "script":
             problems.append(f"sample {i}: unknown kind {kind!r} "
-                            "(expected 'script' or 'identity')")
+                            "(expected 'script', 'memory_script' or 'identity')")
             continue
 
         samples += 1
@@ -400,7 +415,7 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         bnb_4bit_use_double_quant=bool(cfg.get("bnb_4bit_use_double_quant", True)),
         bnb_4bit_compute_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
     )
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
     if tokenizer.pad_token is None:
         # Without a pad token the batched collator cannot distinguish padding
         # from content, and the loss would be computed over padding positions.
@@ -410,6 +425,7 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         model_id, quantization_config=bnb,
         torch_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
         attn_implementation=attn_impl,
+        local_files_only=True,
     )
     # No device_map="auto". On a single GPU it makes accelerate plan a device
     # map that does not exist, which reports the impossible "12.24 GiB allocated
@@ -441,6 +457,10 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
     model.print_trainable_parameters()
 
     # ---- data ---------------------------------------------------------
+    train_rows = read_jsonl(train_path) if train_path.exists() else []
+    val_rows = read_jsonl(val_path) if val_path.exists() else []
+    if not train_rows:
+        raise TrainingError(f"no training data in {train_path}")
     ds = Dataset.from_list(train_rows).train_test_split(
         test_size=0.1, seed=int(cfg.get("seed", 42))) if not val_rows else None
     if val_rows:
@@ -522,10 +542,26 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
                     labels[n - m:n] = a_ids
         return {"input_ids": ids[:max_len], "labels": labels[:max_len]}
 
+    max_len = int(resolve(cfg, "max_seq_length", 2048))
     note(f"tokenizing {len(train_ds)} samples (completion-only loss)")
     train_ds = train_ds.map(tokenize_and_mask)
     if val_path.exists():
         val_ds = val_ds.map(tokenize_and_mask)
+
+    # Drop overlong rows instead of truncating them. Truncating the assistant
+    # turn corrupts the supervision; dropping ~2% of rows is cheaper than
+    # training them wrong.
+    before_train = len(train_ds)
+    train_ds = train_ds.filter(lambda row: len(row["input_ids"]) <= max_len)
+    dropped_train = before_train - len(train_ds)
+    if before_train != len(train_ds):
+        note(f"dropped {dropped_train} overlong train rows (>{max_len} tokens)")
+    if val_path.exists():
+        before_val = len(val_ds)
+        val_ds = val_ds.filter(lambda row: len(row["input_ids"]) <= max_len)
+        dropped_val = before_val - len(val_ds)
+        if dropped_val:
+            note(f"dropped {dropped_val} overlong val rows (>{max_len} tokens)")
 
     # Drop the raw text columns. The collator pads whatever columns remain, and a
     # list-of-dicts column cannot become a tensor -- it would fail deep inside

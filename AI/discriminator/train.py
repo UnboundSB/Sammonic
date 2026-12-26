@@ -240,12 +240,84 @@ def generated_scripts():
 
 
 def split_train_val(rows, cfg, seed=42):
-    """Shuffle and split, deterministically."""
+    """Script-grouped deterministic split.
+
+    All rows belonging to the same SCRIPT stay on the same side of the
+    split -- every section, its rubric distillation row, its real
+    positive, its drift negative, and any generated fake from that script
+    name. Two reasons:
+
+      1. Ranking accuracy is measured by comparing the same candidate
+         under its true prior (label 1) and a drifted prior (label 0). A
+         per-row random split puts those rows in different sets and the
+         metric is undefined (pairs_compared=0), which is exactly what
+         happened on the first D run.
+      2. Per-section splitting leaks the script between train and val: a
+         model can score a section well because it has seen its sibling
+         sections, not because it learned continuity.
+    """
     rng = random.Random(seed)
-    rows = list(rows)
-    rng.shuffle(rows)
-    n_val = max(1, int(len(rows) * 0.1)) if len(rows) >= 10 else 0
-    return rows[n_val:], rows[:n_val]
+    groups = {}
+    order = []
+    for i, row in enumerate(rows):
+        meta = row.get("meta") or {}
+        if "script" in meta:
+            key = ("script", str(meta["script"]))
+        else:
+            key = ("__row__", i)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(row)
+
+    keys = sorted(order, key=lambda k: (str(k[0]), str(k[1])))
+    rng.shuffle(keys)
+    if len(keys) < 2:
+        return list(rows), []
+    n_val = max(1, int(round(len(keys) * 0.1)))
+    n_val = min(n_val, len(keys) - 1)
+
+    def counts(group_keys):
+        pos = neg = 0
+        for k in group_keys:
+            for r in groups[k]:
+                if float(r.get("label", 0.0)) > 0.5:
+                    pos += 1
+                else:
+                    neg += 1
+        return pos, neg
+
+    val_keys = []
+    mixed = [k for k in keys if counts([k])[0] > 0 and counts([k])[1] > 0]
+    if mixed:
+        val_keys.append(mixed[0])
+    for k in keys:
+        if len(val_keys) >= n_val:
+            break
+        if k not in val_keys:
+            val_keys.append(k)
+
+    # Degenerate-corpus fallback: make sure val has both sides so AUC and
+    # ranking accuracy are defined.
+    pos, neg = counts(val_keys)
+    if pos == 0 or neg == 0:
+        for k in keys:
+            if k in val_keys:
+                continue
+            gp, gn = counts([k])
+            if (pos == 0 and gp > 0) or (neg == 0 and gn > 0):
+                val_keys.append(k)
+                pos += gp
+                neg += gn
+            if pos > 0 and neg > 0:
+                break
+
+    vset = set(val_keys)
+    val_rows = [r for k in keys if k in vset for r in groups[k]]
+    train_rows = [r for k in keys if k not in vset for r in groups[k]]
+    if not train_rows:
+        return list(rows), []
+    return train_rows, val_rows
 
 
 # -------------------------------------------------------------- stage 1
@@ -284,9 +356,20 @@ def build_stage1(cfg, dry_run=False):
     if dry_run:
         return [], len(pairs)
 
-    from AI.model.judge import RubricJudge, verdict_to_score
+    from AI.model.judge import RubricJudge, ServedRubricJudge, verdict_to_score
 
-    judge = RubricJudge(model_id=cfg.get("teacher_model"))
+    # A served G (SAMMONIC_JUDGE_URL, e.g. http://127.0.0.1:8080/v1) is
+    # much faster on a 6 GB card than loading the model in transformers:
+    # same prompt, same parser, no extra VRAM. Falls back to the local
+    # RubricJudge (behaviour unchanged) when no URL is given.
+    served_url = os.environ.get("SAMMONIC_JUDGE_URL") or cfg.get("teacher_url")
+    if served_url:
+        note(f"judge: served at {served_url} (no local weights loaded)")
+        judge = ServedRubricJudge(
+            served_url,
+            model=os.environ.get("SAMMONIC_JUDGE_MODEL", "generator"))
+    else:
+        judge = RubricJudge(model_id=cfg.get("teacher_model"))
     rows = []
     for n, pair in enumerate(pairs, 1):
         emit_progress({"stage": "judge", "done": n, "total": len(pairs),
@@ -472,6 +555,22 @@ def _build_trainer_class():
             logits = outputs.logits.float().reshape(-1)
             target = labels.float().reshape(-1)
             loss = F.binary_cross_entropy_with_logits(logits, target)
+            # transformers 5.x passes num_items_in_batch when the loss
+            # accepts it. A custom loss that takes that kwarg is assumed to
+            # return the SUM over the accumulation window divided by
+            # num_items_in_batch, so the Trainer does NOT divide by
+            # gradient_accumulation_steps. Our loss is a MEAN over this
+            # micro-batch; scaling by n_here / num_items_in_batch sums to
+            # the mean over the window. Without this the logged loss and the
+            # gradients were 16x too large (9.59 instead of 0.60).
+            if num_items_in_batch is not None:
+                n_here = float(target.numel())
+                try:
+                    n_total = float(num_items_in_batch)
+                except (TypeError, ValueError):
+                    n_total = 0.0
+                if n_total > 0:
+                    loss = loss * (n_here / n_total)
             return (loss, outputs) if return_outputs else loss
 
     return _ScalarScorerTrainer
@@ -776,10 +875,11 @@ def _train_impl(args, cfg, train_path, val_path, ds_dir,
             note(f"ranking evaluation failed: {exc}")
 
     if ranking:
-        acc = ranking.get("ranking_accuracy")
+        rank_acc = ranking.get("ranking_accuracy")
         auc = ranking.get("auc")
         note(f"  ranking accuracy : "
-             f"{acc:.4f}" if acc is not None else "  ranking accuracy : n/a")
+             f"{rank_acc:.4f}" if rank_acc is not None else
+             "  ranking accuracy : n/a")
         note(f"  AUC              : "
              f"{auc:.4f}" if auc is not None else "  AUC              : n/a")
         note(f"  positives/negatives: {ranking.get('positives')}/"

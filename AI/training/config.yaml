@@ -45,7 +45,7 @@ seed: 42
 # 2048 matches the section-split samples in build_dataset.py (sections of
 # about 5.5k characters). Longer sequences cost VRAM quadratically through
 # attention, which is the binding constraint on a 6 GB card.
-max_seq_length: 2048
+max_seq_length: 1536
 
 # --- quantization (bitsandbytes) -----------------------------------------
 load_in_4bit: true
@@ -87,7 +87,7 @@ max_grad_norm: 1.0
 # micro-batch 1 with 16 steps of accumulation gives an effective batch of 16:
 # the largest batch that fits at this sequence length without OOM.
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 16
+gradient_accumulation_steps: 32
 
 # Trades compute for activation memory. At 2048 tokens on a 4B model this is
 # the difference between fitting and not.

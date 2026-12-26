@@ -128,7 +128,7 @@ Write the full session arc: induction, deepening, narrative journey,
 suggestions, then a waking close."""
 
 MAX_CHUNK = 1000     # max chars per script paragraph in training samples
-SECTION_CHARS = 5500  # chars per continuation sample (fits ~2048 tokens w/ prompt)
+SECTION_CHARS = 3200  # chars per continuation sample (~3-4 sections per 10-min script)
 CONTEXT_CHARS = 700   # how much of the previous section a continuation carries
 
 
@@ -184,6 +184,147 @@ def carry_context(sections, index, limit=CONTEXT_CHARS):
     return tail_of(sections[index - 1], limit)
 
 
+# ------------------------------------------------------------ mid memory
+# THE CONTINUITY WINDOW.
+#
+# The three memory tiers around G:
+#
+#   local      ReferenceMemory / carry_context -- the previous section's
+#              tail, verbatim, 700 chars. Guarantees that section n
+#              continues section n-1. It only holds ONE section, so the
+#              moment a new one is dumped the older text is gone.
+#   mid        THIS -- the last k accepted sections, verbatim, and from
+#              the EARLIER ones only the sentences that stay relevant to
+#              the most recent section (shared content words / named
+#              entities). Keeps names, places and metaphors in their
+#              exact wording without dumping the whole window into the
+#              prompt.
+#   long       MemoryLayer -- compressed [kind] statements, capped,
+#              score-ranked. Lossy on purpose; covers the whole session.
+#
+# TRAIN/SERVE PARITY. The selection below depends ONLY on text that both
+# the dataset builder and the chain have: the accepted section texts.
+# It does not use the brief, the theme or the target section, because the
+# dataset has no brief and using the target would be oracle leakage. The
+# chain's MidMemory calls THIS function, so the two cannot drift apart.
+MID_MEMORY_SECTIONS = 3      # sections the rolling window keeps
+MID_MEMORY_CHARS = 900       # char budget for the rendered mid block
+
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]+")
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+_MID_STOPWORDS = frozenset("""
+    about above after again against because before being below between
+    could doing down during each every from further have having here
+    into itself just like make many more most much must only other
+    over same should some such than that their them then there these
+    they this those through under until very want were what when where
+    which while with would your yours yourself themselves ourselves
+""".split())
+
+
+def _content_tokens(text):
+    """Lowercased content words (4+ letters, no stopwords)."""
+    return {w.lower() for w in _WORD_RE.findall(text or "")
+            if len(w) >= 4 and w.lower() not in _MID_STOPWORDS}
+
+
+def _split_sentences(text):
+    out = []
+    for para in (text or "").split("\n\n"):
+        para = " ".join(para.split())
+        if not para:
+            continue
+        for sent in _SENTENCE_RE.split(para):
+            sent = sent.strip()
+            if len(sent) >= 40:
+                out.append(sent)
+    return out
+
+
+def mid_memory_block(sections, index, k=MID_MEMORY_SECTIONS,
+                     limit=MID_MEMORY_CHARS):
+    """The mid-memory block for the section being generated at `index`.
+
+    `sections` is the list of ACCEPTED section texts in order (0-based).
+    The immediately previous section (index - 1) is already carried
+    verbatim by `carry_context`, so only the sections before that --
+    index-k .. index-2 -- are searched here.
+
+    A sentence is kept only if it is RELEVANT to the previous section:
+    it shares content words (and therefore named entities / motifs) with
+    it. Sentences with no overlap are dropped -- this tier is for
+    continuity, not for reintroducing the whole script. Surviving
+    sentences are ranked by overlap, entity recurrence across the window
+    and recency, then fitted into `limit` characters and returned in
+    chronological order so the prompt reads oldest -> newest into the
+    immediate tail.
+
+    Returns "" when there is nothing relevant (or fewer than two earlier
+    sections exist).
+    """
+    index = int(index)
+    if index <= 1 or not sections:
+        return ""
+    k = max(1, int(k))
+    lo = max(0, index - k)
+    hi = index - 1                       # exclusive: skip immediate prior
+    if hi <= lo:
+        return ""
+    if index - 1 >= len(sections):
+        return ""
+    previous = sections[index - 1]
+
+    query = _content_tokens(previous)
+    if not query:
+        return ""
+
+    # Entity tokens: content words that recur across the kept window.
+    window = sections[lo:index]
+    counts = {}
+    for sec in window:
+        for tok in _content_tokens(sec):
+            counts[tok] = counts.get(tok, 0) + 1
+    entities = {t for t, n in counts.items() if n >= 2}
+
+    candidates = []
+    for offset in range(hi - lo):
+        sec = sections[lo + offset]
+        # distance 1 = the section just before the previous one
+        distance = (hi - 1) - (lo + offset) + 1
+        recency = 0.5 ** max(0, distance - 1)
+        for sent in _split_sentences(sec):
+            toks = _content_tokens(sent)
+            if not toks:
+                continue
+            overlap = len(toks & query) / len(toks)
+            ent = len(toks & entities) / len(toks)
+            if overlap <= 0.0 and ent <= 0.0:
+                continue
+            score = 0.60 * overlap + 0.20 * recency + 0.20 * ent
+            candidates.append((score, distance, len(candidates), sent))
+
+    if not candidates:
+        return ""
+
+    candidates.sort(key=lambda t: (-t[0], t[1], t[2]))
+    chosen, total = [], 0
+    for score, distance, seq, sent in candidates:
+        if len(sent) > limit:
+            continue
+        if chosen and total + len(sent) + 1 > limit:
+            continue
+        chosen.append((distance, seq, score, sent))
+        total += len(sent) + 1
+
+    if not chosen:
+        return ""
+    # Chronological order: oldest section first, newest last. The
+    # immediate prior tail follows this block, so the prompt flows in
+    # time order into the generation point.
+    chosen.sort(key=lambda t: (-t[0], t[1]))
+    return " ".join(t[3] for t in chosen)
+
+
 # The instruction that tells the model to pick up where the carried text
 # left off. It is a CONSTANT, not a per-call string, because it has to
 # appear VERBATIM in both the training samples and the chain's prompts.
@@ -199,6 +340,187 @@ CONTINUE_INSTRUCTION = (
 )
 
 OPENING_INSTRUCTION = "Write a full hypnosis script with {theme}."
+
+# ---------------------------------------------------------------- memory training
+# The assistant turns for memory-aware samples are wrapped in two blocks:
+#
+#     <memory>
+#     [kind] one-line fact
+#     ...
+#     </memory>
+#
+#     <section>
+#     ...script section...
+#     </section>
+#
+# The model is trained to emit both blocks. The memory block is G's own
+# working state: what it must carry forward to the next section. The
+# pipeline only stores the raw block and feeds it back; it does not parse
+# it into objects for the model. The parser here exists only for dataset
+# validation and for building the training targets.
+MEMORY_OPEN = "<memory>"
+MEMORY_CLOSE = "</memory>"
+SECTION_OPEN = "<section>"
+SECTION_CLOSE = "</section>"
+MEMORY_KINDS = ("fact", "image", "directive", "promise")
+MEMORY_MAX_ITEMS = 12
+MEMORY_MAX_BODY = 180
+
+MEMORY_SYSTEM_PROMPT = SYSTEM_PROMPT + """
+
+MEMORY CONTRACT
+- Begin every response with a <memory> block, then a <section> block.
+- The <memory> block holds the durable state for the NEXT section, not a summary of everything ever said.
+- Use one line per item, formatted exactly as [kind] one short sentence.
+- kind is one of: fact, image, directive, promise.
+- Keep at most 12 lines. Update stale lines; do not simply append.
+- Keep the central image, the listener's details, active directives and undelivered promises.
+- The <section> block contains only the script section.
+"""
+
+_MEMORY_SENT_RE = re.compile(r"(?<=[.!?])\s+")
+_MEMORY_KIND_RE = re.compile(r"^\s*\[([a-z_]+)\]\s*(.+?)\s*$", re.I)
+
+
+def _memory_sentences(text):
+    for para in (text or "").split("\n\n"):
+        para = " ".join(para.split())
+        if not para:
+            continue
+        for sent in _MEMORY_SENT_RE.split(para):
+            sent = sent.strip()
+            if len(sent) >= 24:
+                yield sent
+
+
+def _classify_memory_sentence(sentence):
+    s = sentence.lower()
+    if any(w in s for w in ("breathe", "breathing", "relax", "relaxing",
+                            "let go", "let yourself", "allow yourself",
+                            "notice", "focus", "follow", "allow ",
+                            "allow the", "let the")):
+        return "directive"
+    if any(w in s for w in ("soon", "soon you", "will", "when you",
+                            "before long", "eventually", "promise",
+                            "soon enough", "soon be")):
+        return "promise"
+    if any(w in s for w in (
+            "light", "beam", "ocean", "water", "waters", "forest", "tree",
+            "forest path", "mountain", "stair", "staircase", "elevator",
+            "room", "door", "doorway", "path", "cloud", "star", "moon",
+            "sun", "voice", "warmth", "warm", "cool", "river", "lake",
+            "sea", "sky", "wave", "waves", "sand", "sandcastle", "garden",
+            "bridge", "hallway", "stairs", "staircase", "anchor", "anchor")):
+        return "image"
+    return "fact"
+
+
+def extract_memory_entries(text, limit=6):
+    """Heuristically derive memory entries from a section.
+
+    Used ONLY to bootstrap training targets. At run time the model writes
+    its own memory; this is the cold-start supervision.
+    """
+    scored = []
+    for sent in _memory_sentences(text):
+        kind = _classify_memory_sentence(sent)
+        score = {"image": 4.0, "directive": 3.0, "promise": 3.0, "fact": 1.0}[kind]
+        if re.search(r"\b[A-Z][a-z]+\b", sent[1:]):
+            score += 1.0
+        body = re.sub(r"\s+", " ", sent).strip()
+        if len(body) > MEMORY_MAX_BODY:
+            body = body[:MEMORY_MAX_BODY - 1].rsplit(" ", 1)[0] + "."
+        scored.append((score, len(body), kind, body))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked, seen = [], set()
+    for _score, _ln, kind, body in scored:
+        key = body.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append({"kind": kind, "body": body})
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def merge_memory(previous, new, limit=MEMORY_MAX_ITEMS):
+    """Merge prior memory with entries derived from the new section.
+
+    New entries are appended; duplicates by normalized body are dropped;
+    the tail (most recent) wins when over capacity.
+    """
+    merged, seen = [], set()
+    for entry in list(previous or []) + list(new or []):
+        body = re.sub(r"\s+", " ", str(entry.get("body", "")).strip())
+        if not body:
+            continue
+        key = body.lower()[:120]
+        if key in seen:
+            continue
+        seen.add(key)
+        kind = entry.get("kind", "fact")
+        if kind not in MEMORY_KINDS:
+            kind = "fact"
+        merged.append({"kind": kind, "body": body[:MEMORY_MAX_BODY]})
+    return merged[-limit:]
+
+
+def render_memory(entries):
+    lines = [MEMORY_OPEN]
+    for entry in (entries or [])[-MEMORY_MAX_ITEMS:]:
+        body = re.sub(r"\s+", " ", str(entry.get("body", "")).strip())
+        if not body:
+            continue
+        kind = entry.get("kind", "fact")
+        if kind not in MEMORY_KINDS:
+            kind = "fact"
+        lines.append(f"[{kind}] {body}")
+    lines.append(MEMORY_CLOSE)
+    return "\n".join(lines)
+
+
+def parse_memory_entries(text):
+    m = re.search(r"<memory>(.*?)</memory>", text or "", re.S | re.I)
+    if not m:
+        return []
+    entries = []
+    for raw in m.group(1).splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        km = _MEMORY_KIND_RE.match(line)
+        if not km:
+            continue
+        kind, body = km.group(1).lower(), km.group(2).strip()
+        if kind not in MEMORY_KINDS:
+            continue
+        entries.append({"kind": kind, "body": body})
+    return entries
+
+
+def validate_memory_block(text):
+    problems = []
+    m = re.search(r"<memory>(.*?)</memory>", text or "", re.S | re.I)
+    if not m:
+        return ["memory block missing"]
+    entries = parse_memory_entries(text)
+    if not entries:
+        problems.append("memory block has no valid [kind] lines")
+    if len(entries) > MEMORY_MAX_ITEMS:
+        problems.append(f"memory block has {len(entries)} items (max {MEMORY_MAX_ITEMS})")
+    for i, entry in enumerate(entries, 1):
+        if len(entry["body"]) > MEMORY_MAX_BODY:
+            problems.append(f"memory line {i} too long ({len(entry['body'])} chars)")
+        if "\n" in entry["body"]:
+            problems.append(f"memory line {i} contains a newline")
+    return problems
+
+
+def extract_section(text):
+    m = re.search(r"<section>(.*?)</section>", text or "", re.S | re.I)
+    return m.group(1).strip() if m else None
+
 
 
 # The corpus's real average paragraph length. MEASURED from the seed
@@ -273,7 +595,7 @@ def opening_prompt(theme, extra=None):
     return prompt
 
 
-def continuation_prompt(context, extra=None):
+def continuation_prompt(context, extra=None, recent=None):
     """The user turn for a continuation.
 
     Mirrors `AI/chains/generator.py:GeneratorChain._messages`, so the
@@ -284,10 +606,20 @@ def continuation_prompt(context, extra=None):
     `extra` is the chain's brief block. When it is absent the prompt is
     exactly what the training samples use.
 
-    The shared part is the first four paragraphs:
+    `recent` is the mid-memory block (mid_memory_block): selected
+    verbatim sentences from the earlier sections of the continuity
+    window, relevant to the previous section. When absent or empty the
+    prompt is byte-identical to the shape without mid memory.
+
+    The shared part is:
 
         Continue the same script with the next section.
         <blank>
+        [Earlier in the script (for continuity):
+        ---
+        <selected earlier sentences>
+        ---
+        <blank>]
         The previous section ends like this:
         ---
         <the previous section's tail>
@@ -308,14 +640,19 @@ def continuation_prompt(context, extra=None):
             return prompt + "\n\n" + extra
         return prompt
 
-    prompt = (
-        "Continue the same script with the next section.\n\n"
-        "The previous section ends like this:\n"
-        "---\n"
-        f"{context}\n"
-        "---\n\n"
-        + CONTINUE_INSTRUCTION
-    )
+    parts = ["Continue the same script with the next section."]
+    recent = (recent or "").strip()
+    if recent:
+        parts.append("Earlier in the script (for continuity):\n"
+                     "---\n"
+                     f"{recent}\n"
+                     "---")
+    parts.append("The previous section ends like this:\n"
+                 "---\n"
+                 f"{context}\n"
+                 "---")
+    parts.append(CONTINUE_INSTRUCTION)
+    prompt = "\n\n".join(parts)
     if extra:
         return prompt + "\n\n" + extra
     return prompt
@@ -413,18 +750,37 @@ def lint_paragraphs(text, source=None):
 
 
 def split_sections(text):
-    """Split a script into sections of <= SECTION_CHARS on paragraph bounds."""
+    """Split a script into sections of <= SECTION_CHARS on paragraph bounds.
+
+    A greedy split can leave a one-paragraph tail section; the linter (used
+    by the trainer audit too) requires every sample to have >= 2 paragraphs,
+    so any one-paragraph section is merged into its shorter neighbour.
+    """
     paras = [p.strip() for p in text.split("\n\n") if p.strip()]
-    sections, cur = [], ""
+    groups, cur = [], []
     for p in paras:
-        if cur and len(cur) + len(p) + 2 > SECTION_CHARS:
-            sections.append(cur.strip())
-            cur = p
+        if cur and len("\n\n".join(cur)) + len(p) + 2 > SECTION_CHARS:
+            groups.append(cur)
+            cur = [p]
         else:
-            cur = (cur + "\n\n" + p).strip() if cur else p
+            cur.append(p)
     if cur:
-        sections.append(cur.strip())
-    return sections
+        groups.append(cur)
+    while len(groups) > 1:
+        counts = [len(g) for g in groups]
+        if min(counts) >= 2:
+            break
+        i = counts.index(1)
+        if i == 0:
+            j = 1
+        elif i == len(groups) - 1:
+            j = i - 1
+        else:
+            left, right = i - 1, i + 1
+            j = left if len(groups[left]) <= len(groups[right]) else right
+        a, b = sorted((i, j))
+        groups[a:b + 1] = [groups[a] + groups[b]]
+    return ["\n\n".join(g).strip() for g in groups]
 
 
 def derive_theme(text):
@@ -469,7 +825,15 @@ def build(raw_dir=None):
         name = os.path.splitext(os.path.basename(path))[0]
         print("@@PROGRESS " + json.dumps(
             {"i": idx, "total": len(raw_files), "name": name}), flush=True)
-        problems = lint_paragraphs(text, name)
+        # "no sound tags at all" is ADVISORY, not a rejection: the linter's
+        # own message says tagless scripts are allowed when intentional, and
+        # the chain (generator.py/pipeline.py), accept_script.py, the sidecar
+        # and train_qlora.py all treat it as non-blocking. A base-model
+        # bootstrap writes tagless scripts, so rejecting them here would
+        # throw away the whole generated corpus. Every other problem still
+        # rejects the script.
+        problems = [p for p in lint_paragraphs(text, name)
+                    if not p.startswith("no sound tags")]
         if problems:
             rejected.append((name, problems))
             with open(os.path.join(REJ_DIR, name + ".txt"), "w", encoding="utf-8") as f:
@@ -479,8 +843,13 @@ def build(raw_dir=None):
             continue
         sections = split_sections(text)
         theme = derive_theme(text)
+        memory_entries = []
         for i, sec in enumerate(sections):
+            prev_memory = render_memory(memory_entries) if memory_entries else \
+                f"{MEMORY_OPEN}\n{MEMORY_CLOSE}"
+            memory_note = "Current memory:\n" + prev_memory
             context = carry_context(sections, i)
+            recent = mid_memory_block(sections, i)
             # The length hint is in the SAMPLE, not just at serve time.
             #
             # The chain sends "write about N paragraphs" and the model
@@ -493,23 +862,27 @@ def build(raw_dir=None):
             # instruction and the target agree exactly.
             n_paras = len([p for p in sec.split("\n\n") if p.strip()])
             hint = length_hint(n_paras)
+            new_entries = extract_memory_entries(sec, limit=4)
+            memory_entries = merge_memory(memory_entries, new_entries,
+                                          MEMORY_MAX_ITEMS)
+            assistant = (render_memory(memory_entries) + "\n\n"
+                         + SECTION_OPEN + "\n" + sec.strip() + "\n"
+                         + SECTION_CLOSE)
+            mem_suffix = hint + "\n\n" + memory_note
             if i == 0:
-                msgs = [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": opening_prompt(theme,
-                                                               extra=hint)},
-                    {"role": "assistant", "content": sec},
-                ]
+                user = opening_prompt(theme, extra=mem_suffix)
             else:
-                msgs = [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": continuation_prompt(context,
-                                                                    extra=hint)},
-                    {"role": "assistant", "content": sec},
-                ]
+                user = continuation_prompt(context, extra=mem_suffix,
+                                           recent=recent)
+            msgs = [
+                {"role": "system", "content": MEMORY_SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": assistant},
+            ]
             samples.append({"source": name, "part": i + 1,
-                            "kind": "script",
+                            "kind": "memory_script",
                             "context_chars": len(context),
+                            "recent_chars": len(recent),
                             "target_paras": n_paras,
                             "messages": msgs})
 
@@ -559,6 +932,7 @@ def build(raw_dir=None):
                     "part": r.get("part"),
                     "kind": r.get("kind", "script"),
                     "context_chars": r.get("context_chars"),
+                    "recent_chars": r.get("recent_chars"),
                     "target_paras": r.get("target_paras"),
                 }, ensure_ascii=False) + "\n")
     print(f"train: {len(train)} -> {TRAIN_JSONL}")

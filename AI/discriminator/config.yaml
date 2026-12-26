@@ -141,17 +141,22 @@ lora_dropout: 0.05
 # The trainer falls back to adamw_torch if bitsandbytes is unavailable.
 optim: "paged_adamw_8bit"
 
-learning_rate: 1.0e-5          # full fine-tune of a 395M encoder
+learning_rate: 5.0e-5          # full fine-tune of a 395M encoder; 1e-5 for
+                               # 39 steps left the fresh classifier head
+                               # essentially untrained (first run: AUC 0.7245,
+                               # val loss ~ chance)
 lr_scheduler_type: "cosine"
-warmup_ratio: 0.03
+warmup_ratio: 0.05
 weight_decay: 0.01
-num_train_epochs: 3
+num_train_epochs: 5
 max_grad_norm: 1.0
 logging_steps: 5
 save_strategy: "epoch"
 
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 16   # effective batch 16
+gradient_accumulation_steps: 8    # effective batch 8 -- more optimizer steps
+                                  # on a 194-row corpus (the first run had
+                                  # only 39 steps total)
 gradient_checkpointing: true
 
 # --- what D is trained on ------------------------------------------------

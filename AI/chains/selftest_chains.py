@@ -56,6 +56,7 @@ from AI.chains.intake import (  # noqa: E402
 from AI.chains.memory import (  # noqa: E402
     MEMORY_GRAMMAR,
     MemoryLayer,
+    MidMemory,
     PINNED_KINDS,
     ReferenceMemory,
     estimate_tokens,
@@ -64,9 +65,11 @@ from AI.chains.memory import (  # noqa: E402
 from AI.datapipeline.build_dataset import (  # noqa: E402
     ALLOWED_TAGS,
     CONTEXT_CHARS,
+    MID_MEMORY_CHARS,
     SYSTEM_PROMPT,
     carry_context,
     continuation_prompt,
+    mid_memory_block,
     opening_prompt,
     tail_of,
 )
@@ -828,9 +831,9 @@ def test_adaptive_budget():
     budgets = []
     orig = ScriptPipeline._generate_one
 
-    def spy(self, req_, plan_, reference_):
+    def spy(self, req_, plan_, reference_, recent_=""):
         budgets.append(plan_["budget_chars"])
-        return orig(self, req_, plan_, reference_)
+        return orig(self, req_, plan_, reference_, recent_)
 
     short = "Short section. " * 20      # ~300 chars, whatever is asked
     pipe2 = ScriptPipeline(generator=GeneratorChain(llm=_FixedLLM(short)),
@@ -962,6 +965,109 @@ def test_reference_memory():
           "the reference snapshot is a dict with the lifecycle counters")
     check(json.dumps(snap) is not None,
           "the reference snapshot serializes to JSON")
+
+
+def test_mid_memory():
+    """The middle tier: a rolling window of sections, relevant sentences only."""
+    print("\n== the mid memory (continuity window) ==")
+
+    # Three accepted sections. The entity words (Mara, copper, telescope,
+    # brass, compass) appear in section 0 and again in the previous
+    # section (2). Section 1 is about something else and must contribute
+    # nothing.
+    s0 = ("Mara stood beside the copper telescope and waited. "
+          "The brass compass on the shelf pointed north, always north. "
+          "A flock of geese crossed the darkening sky.")
+    s1 = ("The weather turned mild and the windows were opened. "
+          "Somebody in the kitchen hummed a quiet tune.")
+    s2 = ("Mara adjusted the copper telescope and checked the brass "
+          "compass again. The night air was cold and still.")
+    sections = [s0, s1, s2]
+
+    block = mid_memory_block(sections, 3)
+    check("copper telescope" in block,
+          "a relevant sentence from an earlier section is selected", block)
+    check("brass compass" in block,
+          "the entity-bearing earlier sentence survives verbatim")
+    check("geese" not in block,
+          "an irrelevant sentence from the same section is dropped")
+    check("kitchen" not in block,
+          "an irrelevant section contributes nothing")
+    check(len(block) <= MID_MEMORY_CHARS,
+          "the mid block respects its char budget", f"{len(block)} chars")
+
+    check(mid_memory_block(sections, 0) == "",
+          "the first section has no mid memory")
+    check(mid_memory_block(sections, 1) == "",
+          "the second section has no earlier sections to draw from")
+    check(mid_memory_block(["alpha beta gamma", "delta epsilon zeta"], 2) == "",
+          "no relevant overlap means an empty block")
+
+    # --- the prompt placement ---------------------------------------
+    context = "The night air was cold and still."
+    without = continuation_prompt(context)
+    with_mid = continuation_prompt(context, recent=block)
+    check(with_mid != without,
+          "the recent block changes the continuation prompt")
+    check(with_mid.index("Earlier in the script (for continuity):")
+          < with_mid.index("The previous section ends like this:"),
+          "the earlier block comes BEFORE the previous-section tail")
+    check(without == (
+        "Continue the same script with the next section.\n\n"
+        "The previous section ends like this:\n---\n"
+        f"{context}\n---\n\n"
+        + "Continue from exactly there. Do not repeat it, do not restate "
+          "it, do not begin a new scene."),
+        "with no recent block the prompt is unchanged")
+
+    # --- MidMemory is the same rule as the dataset builder ----------
+    mid = MidMemory()
+    for sec in sections:
+        mid.push(sec)
+    check(mid.render() == mid_memory_block(sections, len(sections)),
+          "MidMemory.render() equals the dataset's mid_memory_block")
+
+    # At index 4 the rolling window has dropped section 0; the dataset's
+    # full-history call with the same k must still agree.
+    s3 = ("The brass compass was warm in Mara's hand. "
+          "Outside the copper telescope pointed at the silent snow.")
+    s4 = "Mara listened to the snow and waited."
+    mid.push(s3)
+    check(len(mid) == 3, "the rolling window is bounded to k sections")
+    full = sections + [s3, s4]
+    check(mid.render() == mid_memory_block(full, 4),
+          "the rolled window agrees with the full-history builder")
+    check(mid.snapshot()["sections"] == 3
+          and json.dumps(mid.snapshot()) is not None,
+          "the mid memory snapshot is inspectable and JSON-able")
+
+    # --- pipeline wiring: the mid block reaches the generator -------
+    from AI.chains.pipeline import ScriptPipeline, ScriptRequest
+
+    class _Recorder(_AnsweringLLM):
+        def __init__(self):
+            self.calls = []
+            self.answer = (
+                "The copper telescope gleams in the lamplight while Mara "
+                "watches the brass compass turn slowly on the shelf. "
+                "The night air is cold and still around her.\n\n"
+                "The snow falls quietly outside the window and the room "
+                "stays warm, and Mara listens to the silence with the "
+                "brass compass resting in her hand.")
+
+    rec = _Recorder()
+    pipe = ScriptPipeline(generator=GeneratorChain(llm=rec),
+                          discriminator=None, compress=False)
+    pipe.run(ScriptRequest(theme="a lighthouse at dusk", minutes=10,
+                           section_chars=600, max_attempts=1))
+    saw_mid = any("Earlier in the script (for continuity):" in c[0][-1]["content"]
+                  for c in rec.calls)
+    check(saw_mid,
+          "the mid block reaches the generator's user turn on later sections",
+          f"{len(rec.calls)} call(s)")
+    res = pipe.mid_memory.snapshot()
+    check(isinstance(res, dict) and "capacity" in res,
+          "the pipeline owns and snapshots the mid memory")
 
 
 def test_pinned_memory():
@@ -1396,6 +1502,7 @@ def main():
     test_adaptive_budget()
     test_pipeline_wiring()
     test_reference_memory()
+    test_mid_memory()
     test_pinned_memory()
     test_gpu_lock()
 

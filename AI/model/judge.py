@@ -234,6 +234,64 @@ class RubricJudge:
         return parsed
 
 
+class ServedRubricJudge:
+    """The same rubric judge, backed by a running llama-server.
+
+    `RubricJudge` loads a 3B model in transformers. On a 6 GB card that
+    does not fit in VRAM undivided and loads CPU-resident, so judging a
+    whole corpus takes hours. When G is already being served by
+    llama-server (for example while the discriminator's stage-1 labels
+    are built), this class answers in seconds with the same prompt and
+    the same parser -- only the transport differs.
+
+    OpenAI-compatible chat endpoint: POST {base_url}/v1/chat/completions.
+    """
+
+    def __init__(self, base_url, model="generator", max_new_tokens=400,
+                 timeout=600.0):
+        self.url = base_url.rstrip("/")
+        if not self.url.endswith("/v1"):
+            self.url = self.url + "/v1"
+        self.model = model
+        self.max_new_tokens = int(max_new_tokens)
+        self.timeout = float(timeout)
+
+    def answer(self, text):
+        """The judge's raw answer for one piece of text."""
+        import urllib.request
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": load_rubric()},
+                {"role": "user", "content": "Judge this script.\n\n" + text},
+            ],
+            "temperature": 0.0,
+            "max_tokens": self.max_new_tokens,
+            "stream": False,
+        }
+        req = urllib.request.Request(
+            self.url + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer sk-local"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        msg = data["choices"][0]["message"]["content"]
+        if isinstance(msg, list):
+            msg = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in msg)
+        return (msg or "").strip()
+
+    def score(self, text):
+        raw = self.answer(text)
+        parsed = parse_verdict(raw)
+        parsed["raw"] = raw
+        return parsed
+
+
 def dry_run():
     print("== DRY RUN (no weights loaded) ==")
     problems = []

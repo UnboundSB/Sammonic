@@ -201,23 +201,25 @@ class GeneratorChain:
     # ------------------------------------------------------------ prompts
     def _messages(self, brief: str, memory_block: str,
                   prior_tail: str, theme: str = "",
-                  index: int = 0) -> List[Dict[str, str]]:
+                  index: int = 0,
+                  recent_block: str = "") -> List[Dict[str, str]]:
         """Build the prompt for one section.
 
-        The prompt has four parts, in this order:
-          1. the system prompt (the format contract)
-          2. the memory block  (long-range consistency)
-          3. the prior tail    (local continuity)
-          4. the brief         (what this section must do)
+        The prompt has five parts, in this order:
+          1. the system prompt  (the format contract)
+          2. the memory block   (long-range consistency: compressed facts)
+          3. the recent block   (mid continuity: relevant earlier sentences)
+          4. the prior tail     (local continuity: the previous section)
+          5. the brief          (what this section must do)
 
-        The order matters. The memory block goes ABOVE the prior tail so
-        that the most recent text is closest to the generation point,
-        which is where attention is strongest.
+        The order matters: oldest context furthest from the generation
+        point, the immediately previous section closest to it.
 
         THE USER TURN IS BUILT BY THE SHARED FUNCTIONS, not retyped:
 
             index 0 -> build_dataset.opening_prompt(theme)
-            index n -> build_dataset.continuation_prompt(prior_tail)
+            index n -> build_dataset.continuation_prompt(
+                            prior_tail, recent=recent_block)
 
         Those are the same functions the dataset builder uses for its
         samples, so the chain's user turn is a strict EXTENSION of the
@@ -254,7 +256,8 @@ class GeneratorChain:
         if index == 0:
             user = opening_prompt(theme, extra=extra)
         else:
-            user = continuation_prompt(prior_tail.strip(), extra=extra)
+            user = continuation_prompt(prior_tail.strip(), extra=extra,
+                                       recent=recent_block)
 
         return [
             {"role": "system", "content": system},
@@ -338,7 +341,8 @@ class GeneratorChain:
     # ----------------------------------------------------------- sections
     def generate_section(self, req: SectionRequest, prior_tail: str = "",
                          max_attempts: int = 1,
-                         feedback: Optional[Dict] = None) -> SectionResult:
+                         feedback: Optional[Dict] = None,
+                         recent_block: str = "") -> SectionResult:
         """Generate one section, with the lint gate.
 
         The memory selection is done per attempt, because a revision is
@@ -362,7 +366,8 @@ class GeneratorChain:
         memory_block = selected.as_prompt()
 
         messages = self._messages(req.brief, memory_block, prior_tail,
-                                  theme=req.theme, index=req.index)
+                                  theme=req.theme, index=req.index,
+                                  recent_block=recent_block)
 
         if feedback and feedback.get("text"):
             messages = messages + [
