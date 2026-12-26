@@ -42,10 +42,9 @@ min_samples: 50
 seed: 42
 
 # --- token budget --------------------------------------------------------
-# 2048 matches the section-split samples in build_dataset.py (sections of
-# about 5.5k characters). Longer sequences cost VRAM quadratically through
-# attention, which is the binding constraint on a 6 GB card.
-max_seq_length: 1536
+# 1024 tokens per sample keeps steps fast on the 6 GB card while still fitting
+# the section-split samples from build_dataset.py (SECTION_CHARS 3200 -> ~1000 tokens).
+max_seq_length: 1024
 
 # --- quantization (bitsandbytes) -----------------------------------------
 load_in_4bit: true
@@ -84,17 +83,17 @@ weight_decay: 0.01
 num_train_epochs: 2
 max_grad_norm: 1.0
 
-# micro-batch 1 with 16 steps of accumulation gives an effective batch of 16:
-# the largest batch that fits at this sequence length without OOM.
+# micro-batch 1 with 8 steps of accumulation gives an effective batch of 8:
+# fits comfortably on the 6 GB card without making each step take forever.
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 32
+gradient_accumulation_steps: 8
 
 # Trades compute for activation memory. At 2048 tokens on a 4B model this is
 # the difference between fitting and not.
 gradient_checkpointing: true
 
 # --- logging / checkpointing --------------------------------------------
-logging_steps: 5
+logging_steps: 1
 save_strategy: "epoch"
 output_dir: "AI/model/adapters"
 run_name: ""                    # blank = generated from timestamp

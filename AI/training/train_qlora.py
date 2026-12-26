@@ -426,6 +426,7 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         torch_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
         attn_implementation=attn_impl,
         local_files_only=True,
+        use_kernels=False,
     )
     # No device_map="auto". On a single GPU it makes accelerate plan a device
     # map that does not exist, which reports the impossible "12.24 GiB allocated
@@ -493,7 +494,6 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         gradient_accumulation_steps=acc,
         learning_rate=float(resolve(cfg, "learning_rate", 1.0e-4)),
         lr_scheduler_type=cfg.get("lr_scheduler_type", "cosine"),
-        warmup_ratio=float(cfg.get("warmup_ratio", 0.03)),
         weight_decay=float(cfg.get("weight_decay", 0.01)),
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
         optim=cfg.get("optim", "paged_adamw_8bit"),
