@@ -129,6 +129,8 @@ def main(argv=None):
     p.add_argument("--base", required=True)
     p.add_argument("--adapter", required=True)
     p.add_argument("--out", default=None)
+    p.add_argument("--dtype", default="float32",
+                   choices=["float32", "float16", "bfloat16"])
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_merge)
 

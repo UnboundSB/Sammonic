@@ -952,11 +952,15 @@ def verify_gguf(path, expect_arch=None, expect_tensors=None):
 
 
 # ------------------------------------------------------------------- merge
-def merge_lora(base_model, adapter, out_dir=None, dry_run=False):
+def merge_lora(base_model, adapter, out_dir=None, dry_run=False, dtype="float32"):
     """Merge a LoRA adapter into its base model, producing a full checkpoint.
 
     This is the step between training and exporting: the GGUF converter
     reads a plain safetensors checkpoint, not a PEFT adapter.
+
+    `dtype` defaults to float32 (the historical behaviour). On a machine with
+    little RAM (e.g. a free Colab worker, ~12 GB) a 3B model in float32 is
+    12.8 GB before overhead and will OOM; pass "float16" to halve that.
     """
     base = Path(base_model)
     adapter = Path(adapter)
@@ -980,9 +984,18 @@ def merge_lora(base_model, adapter, out_dir=None, dry_run=False):
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    note("loading base model (this takes a while and a lot of RAM)")
+    torch_dtype = {
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+    }.get(str(dtype), None)
+    if torch_dtype is None:
+        raise ExportError(f"unknown merge dtype {dtype!r} "
+                          "(use float32, float16 or bfloat16)")
+    note(f"loading base model (this takes a while and a lot of RAM; dtype={dtype})")
     model = AutoModelForCausalLM.from_pretrained(
-        str(base), torch_dtype=torch.float32, device_map="cpu")
+        str(base), torch_dtype=torch_dtype, device_map="cpu",
+        low_cpu_mem_usage=True)
     note("applying adapter")
     model = PeftModel.from_pretrained(model, str(adapter))
     note("merging")
@@ -1168,7 +1181,8 @@ def cmd_verify(args):
 
 
 def cmd_merge(args):
-    result = merge_lora(args.base, args.adapter, args.out, args.dry_run)
+    result = merge_lora(args.base, args.adapter, args.out, args.dry_run,
+                        getattr(args, "dtype", "float32"))
     if not args.dry_run:
         emit_result(result)
     return result
@@ -1217,6 +1231,8 @@ def main(argv=None):
     p.add_argument("--base", required=True)
     p.add_argument("--adapter", required=True)
     p.add_argument("--out", default=None)
+    p.add_argument("--dtype", default="float32",
+                   choices=["float32", "float16", "bfloat16"])
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_merge)
 
