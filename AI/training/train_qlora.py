@@ -386,6 +386,43 @@ def train(config_path, resume=None, force_gpu=False, lock_timeout=0.0):
         note("GPU lease released")
 
 
+def tokenize_with_mask(tokenizer, row, max_len):
+    """Tokenize one chat row with completion-only labels.
+
+    Returns input_ids/labels capped at `max_len`, plus `full_length` (the
+    untruncated length). The caller filters on `full_length`: truncating an
+    overlong row would silently chop the end of the assistant turn -- the
+    part that is actually supervised -- which is why overlong rows are
+    dropped instead of truncated.
+    """
+    msgs = [m for m in row["messages"] if isinstance(m, dict)]
+    full = tokenizer.apply_chat_template(msgs, tokenize=False,
+                                         add_generation_prompt=False)
+    ids = tokenizer(full, add_special_tokens=False)["input_ids"]
+
+    assistant_text = next((m.get("content", "") for m in msgs
+                           if m.get("role") == "assistant"), None)
+    labels = [-100] * len(ids)
+    if assistant_text:
+        a_ids = tokenizer(assistant_text, add_special_tokens=False)["input_ids"]
+        span = len(a_ids)
+        n, m = len(ids), len(a_ids)
+        # Locate the assistant tokens as a contiguous run inside the full
+        # rendering; the chat template wraps them, so it is a substring, not
+        # necessarily at the end.
+        for start in range(n - m + 1):
+            if ids[start:start + m] == a_ids:
+                labels[start:start + m] = a_ids
+                break
+        else:
+            # Fallback: mask the last `m` tokens, which is where an assistant
+            # turn lands in every chat template in this family.
+            if m <= n:
+                labels[n - m:n] = a_ids
+    return {"input_ids": ids[:max_len], "labels": labels[:max_len],
+            "full_length": len(ids)}
+
+
 def _train_impl(cfg, train_path, val_path, ds_dir, resume):
     """The part that needs the GPU. Called with the card already claimed."""
     config_path = resolve(cfg, "_config_path", DEFAULT_CONFIG)
@@ -408,12 +445,28 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
     attn_impl = "sdpa" if torch.cuda.is_available() else "eager"
     config_path = cfg.get("_config_path", DEFAULT_CONFIG)
 
-    note(f"loading {model_id} (4-bit NF4, attn={attn_impl})")
+    # bf16 on Ampere+; fp16 on Turing (Colab's free T4 does not support bf16).
+    # If bf16 is requested on a card that cannot do it, fall back to fp16 so
+    # mixed precision matches the 4-bit compute dtype instead of silently
+    # running an fp16 dequant against fp32 LoRA weights.
+    use_bf16 = bool(cfg.get("bf16", True))
+    use_fp16 = bool(cfg.get("fp16", False))
+    if use_bf16 and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        note("bf16 requested but this GPU does not support it; using fp16")
+        use_bf16, use_fp16 = False, True
+    if use_bf16 and use_fp16:
+        use_fp16 = False
+    if not use_bf16 and not use_fp16 and torch.cuda.is_available():
+        note("neither bf16 nor fp16 enabled; defaulting to fp16 mixed precision")
+        use_fp16 = True
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    note(f"loading {model_id} (4-bit NF4, attn={attn_impl}, dtype={compute_dtype})")
     bnb = BitsAndBytesConfig(
         load_in_4bit=bool(cfg.get("load_in_4bit", True)),
         bnb_4bit_quant_type=cfg.get("bnb_4bit_quant_type", "nf4"),
         bnb_4bit_use_double_quant=bool(cfg.get("bnb_4bit_use_double_quant", True)),
-        bnb_4bit_compute_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
+        bnb_4bit_compute_dtype=compute_dtype,
     )
     tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
     if tokenizer.pad_token is None:
@@ -423,7 +476,7 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
 
     model = AutoModelForCausalLM.from_pretrained(
         model_id, quantization_config=bnb,
-        torch_dtype=torch.bfloat16 if cfg.get("bf16", True) else torch.float16,
+        torch_dtype=compute_dtype,
         attn_implementation=attn_impl,
         local_files_only=True,
         use_kernels=False,
@@ -498,12 +551,13 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
         optim=cfg.get("optim", "paged_adamw_8bit"),
         gradient_checkpointing=bool(cfg.get("gradient_checkpointing", True)),
-        bf16=bool(cfg.get("bf16", True)),
+        bf16=use_bf16,
+        fp16=use_fp16,
         logging_steps=int(cfg.get("logging_steps", 5)),
         save_strategy=cfg.get("save_strategy", "epoch"),
         report_to="none",
         run_name=run_name,
-        eval_strategy="epoch" if val_ds else "no",
+        eval_strategy="no",
         remove_unused_columns=False,
     )
 
@@ -514,92 +568,64 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
     # teaches the model to re-emit instructions it is never asked for at
     # inference time, so this masking is a correctness requirement, not a
     # refinement.
-    def tokenize_and_mask(row):
-        max_len = int(resolve(cfg, "max_seq_length", 2048))
-        msgs = [m for m in row["messages"] if isinstance(m, dict)]
-        full = tokenizer.apply_chat_template(msgs, tokenize=False,
-                                            add_generation_prompt=False)
-        ids = tokenizer(full, add_special_tokens=False)["input_ids"]
-
-        assistant_text = next((m.get("content", "") for m in msgs
-                               if m.get("role") == "assistant"), None)
-        labels = [-100] * len(ids)
-        if assistant_text:
-            a_ids = tokenizer(assistant_text, add_special_tokens=False)["input_ids"]
-            span = len(a_ids)
-            n, m = len(ids), len(a_ids)
-            # Locate the assistant tokens as a contiguous run inside the
-            # full rendering; the chat template wraps them, so it is a
-            # substring, not necessarily at the end.
-            for start in range(n - m + 1):
-                if ids[start:start + m] == a_ids:
-                    labels[start:start + m] = a_ids
-                    break
-            else:
-                # Fallback: mask the last `m` tokens, which is where an
-                # assistant turn lands in every chat template in this family.
-                if m <= n:
-                    labels[n - m:n] = a_ids
-        return {"input_ids": ids[:max_len], "labels": labels[:max_len]}
-
+    #
+    # tokenize_with_mask returns the UNTRUNCATED length as `full_length`;
+    # the filter below uses that, because filtering on the already-truncated
+    # input_ids would never drop anything and overlong rows would silently
+    # lose the end of the assistant turn (or all of it).
     max_len = int(resolve(cfg, "max_seq_length", 2048))
-    note(f"tokenizing {len(train_ds)} samples (completion-only loss)")
-    train_ds = train_ds.map(tokenize_and_mask)
-    if val_path.exists():
-        val_ds = val_ds.map(tokenize_and_mask)
+    note(f"tokenizing {len(train_ds)} samples (completion-only loss, max_len={max_len})")
+    train_ds = train_ds.map(lambda row: tokenize_with_mask(tokenizer, row, max_len))
+    if val_rows:
+        val_ds = val_ds.map(lambda row: tokenize_with_mask(tokenizer, row, max_len))
 
     # Drop overlong rows instead of truncating them. Truncating the assistant
-    # turn corrupts the supervision; dropping ~2% of rows is cheaper than
+    # turn corrupts the supervision; dropping overlong rows is cheaper than
     # training them wrong.
     before_train = len(train_ds)
-    train_ds = train_ds.filter(lambda row: len(row["input_ids"]) <= max_len)
+    train_ds = train_ds.filter(lambda row: row["full_length"] <= max_len)
     dropped_train = before_train - len(train_ds)
-    if before_train != len(train_ds):
-        note(f"dropped {dropped_train} overlong train rows (>{max_len} tokens)")
-    if val_path.exists():
-        before_val = len(val_ds)
-        val_ds = val_ds.filter(lambda row: len(row["input_ids"]) <= max_len)
-        dropped_val = before_val - len(val_ds)
-        if dropped_val:
-            note(f"dropped {dropped_val} overlong val rows (>{max_len} tokens)")
+    note(f"train rows kept: {len(train_ds)}/{before_train} "
+         f"(dropped {dropped_train} over {max_len} tokens)")
+    if not len(train_ds):
+        raise TrainingError(
+            f"no training rows fit max_seq_length={max_len} "
+            f"(all {before_train} were overlong); raise max_seq_length")
 
-    # Drop the raw text columns. The collator pads whatever columns remain, and a
-    # list-of-dicts column cannot become a tensor -- it would fail deep inside
-    # tokenizer.pad with a complaint about "excessive nesting" rather than
-    # anything pointing at this line.
-    #
-    # "context_chars" is here because build_dataset.py writes it alongside
-    # "source" and "part" as provenance. It is a plain int and would pad
-    # without complaint, but it is not a training input either, and a
-    # column that is silently fed to the model is worse than one that is
-    # explicitly dropped.
-    #
-    # "kind" is here for the same reason and it is WORSE than the others: it
-    # is a STRING, and a string column cannot become a tensor at all. The
-    # identity rows write "identity" into it (see AI/datapipeline/identity.py)
-    # and the dataset builder writes "script" into every other row.
-    drop_cols = [c for c in ("messages", "source", "part", "kind",
-                             "context_chars", "target_paras")
-                 if c in train_ds.column_names]
-    if drop_cols:
-        train_ds = train_ds.remove_columns(drop_cols)
-    if val_path.exists():
-        vdrop = [c for c in ("messages", "source", "part", "kind",
-                             "context_chars", "target_paras")
-                 if c in val_ds.column_names]
-        if vdrop:
-            val_ds = val_ds.remove_columns(vdrop)
+    eval_ds = None
+    if val_rows:
+        before_val = len(val_ds)
+        val_ds = val_ds.filter(lambda row: row["full_length"] <= max_len)
+        dropped_val = before_val - len(val_ds)
+        note(f"val rows kept: {len(val_ds)}/{before_val} "
+             f"(dropped {dropped_val} over {max_len} tokens)")
+        if len(val_ds):
+            eval_ds = val_ds
+
+    # Keep ONLY the columns the model consumes. Provenance columns are
+    # strings/ints (e.g. "kind", "recent_chars"); with remove_unused_columns
+    # False a leftover column reaches the collator and then the model as an
+    # unexpected keyword argument.
+    keep_cols = ("input_ids", "labels")
+    drop_train = [c for c in train_ds.column_names if c not in keep_cols]
+    if drop_train:
+        train_ds = train_ds.remove_columns(drop_train)
+    if eval_ds is not None:
+        drop_val = [c for c in eval_ds.column_names if c not in keep_cols]
+        if drop_val:
+            eval_ds = eval_ds.remove_columns(drop_val)
     note(f"training columns: {train_ds.column_names}")
 
     collator = DataCollatorForSeq2Seq(
         tokenizer, padding=True, pad_to_multiple_of=8,
         label_pad_token_id=-100, return_tensors="pt")
 
+    args.eval_strategy = "epoch" if eval_ds is not None else "no"
     trainer = Trainer(
         model=model,
         args=args,
         train_dataset=train_ds,
-        eval_dataset=val_ds if val_path.exists() else None,
+        eval_dataset=eval_ds,
         data_collator=collator,
     )
 
@@ -613,7 +639,7 @@ def _train_impl(cfg, train_path, val_path, ds_dir, resume):
         "base_model": model_id,
         "config": str(config_path),
         "samples": len(train_ds),
-        "val_samples": len(val_ds) if val_path.exists() else 0,
+        "val_samples": len(eval_ds) if eval_ds is not None else 0,
         "source_scripts": count_source_scripts(ds_dir),
         "dataset_sha": dataset_digest([train_path, val_path]) if train_path.exists() else "",
         "hyperparameters": {

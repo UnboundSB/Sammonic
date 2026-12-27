@@ -42,8 +42,14 @@ min_samples: 50
 seed: 42
 
 # --- token budget --------------------------------------------------------
-# 1024 tokens per sample keeps steps fast on the 6 GB card while still fitting
-# the section-split samples from build_dataset.py (SECTION_CHARS 3200 -> ~1000 tokens).
+# MEASURED on the rebuilt 8,701-row memory dataset (tokenizer audit):
+#   p50=1121, p95=1440, p99=1599, max=2166 tokens
+# Retention: 1024 keeps only ~26% of rows, 1536 keeps ~98%, 2048 keeps
+# ~99.95% (4 rows over), 2560 keeps 100%. The trainer drops overlong rows
+# (never truncates them), so 1024 silently loses three quarters of the data.
+# 1024 is kept here only because it is what fits the 6 GB local card; on a
+# larger GPU (Colab T4/L4 15 GB+) use 2048 -- Sammonic_Pipeline.ipynb
+# overrides this to 2048 in its own config_colab.yaml.
 max_seq_length: 1024
 
 # --- quantization (bitsandbytes) -----------------------------------------
@@ -99,8 +105,11 @@ output_dir: "AI/model/adapters"
 run_name: ""                    # blank = generated from timestamp
 events_file: "AI/training/events.jsonl"
 
-# bf16 on Ampere+; set false if the GPU is pre-Ampere or bf16 behaves badly.
+# bf16 on Ampere+; set false and fp16 true on pre-Ampere cards (Colab T4).
+# The trainer also auto-falls back to fp16 if bf16 is requested on a card
+# that does not support it.
 bf16: true
+fp16: false
 
 # Completion-only loss: the system and user turns are masked in the labels, so
 # the model only learns to write the assistant turn. Training on the
